@@ -1,0 +1,113 @@
+# Builds TKN View for Windows and macOS when a version tag (vX.Y.Z) arrives,
+# and publishes the installers as a GitHub release. Installed copies find it
+# through latest.json (the updater's address in src-tauri/tauri.conf.json)
+# and install it only if its signature matches the public key built into
+# the app.
+#
+# The release stays a draft until every build has uploaded and latest.json
+# lists every platform, so an installed copy never sees a half-finished
+# version.
+#
+# Needs one repo secret (Settings > Secrets and variables > Actions):
+#   TAURI_SIGNING_PRIVATE_KEY  the updater's private signing key
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.release.outputs.id }}
+    steps:
+      - name: The signing key is set
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: '[ -n "$KEY" ] || { echo "TAURI_SIGNING_PRIVATE_KEY is not set: nothing built"; exit 1; }'
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: A draft release for the tag (its message becomes the notes)
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            git for-each-ref "refs/tags/$TAG" --format='%(contents)' > notes.md
+            gh release create "$TAG" --draft --verify-tag --title "TKN View ${TAG#v}" --notes-file notes.md
+          fi
+          [ "$(gh release view "$TAG" --json isDraft -q .isDraft)" = true ] || { echo "$TAG is already published: nothing to do"; exit 1; }
+          echo "id=$(gh api "repos/$GITHUB_REPOSITORY/releases" -q ".[] | select(.tag_name==\"$TAG\") | .id")" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: draft
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: windows-latest
+            args: --bundles nsis
+            targets: ""
+          # One app for both Apple silicon and Intel Macs.
+          - platform: macos-latest
+            args: --target universal-apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - run: npm ci
+
+      - name: Rust tests
+        run: npm run test:rust
+
+      - name: Build, sign and upload
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          releaseId: ${{ needs.draft.outputs.id }}
+          args: --config src-tauri/tauri.release.conf.json ${{ matrix.args }}
+          includeUpdaterJson: true
+
+  publish:
+    needs: [draft, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every platform is in latest.json, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir .
+          for p in windows-x86_64 darwin-aarch64 darwin-x86_64; do
+            jq -e --arg p "$p" '.platforms[$p].url and .platforms[$p].signature' latest.json >/dev/null \
+              || { echo "latest.json has no signed $p build: the release stays a draft"; exit 1; }
+          done
+          jq -e --arg v "${TAG#v}" '.version == $v or .version == ("v" + $v)' latest.json >/dev/null \
+            || { echo "latest.json is for another version: the release stays a draft"; exit 1; }
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

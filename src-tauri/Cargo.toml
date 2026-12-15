@@ -1,0 +1,50 @@
+[package]
+name = "tknview"
+version = "0.1.0"
+description = "Menu bar / tray monitor for AI subscription usage limits"
+edition = "2021"
+
+[lib]
+name = "tknview_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# TKN View Dev: the separate test app (src/flavor.rs). Build with
+# `npm run dev` / `npm run build:dev`, never for a release.
+dev-app = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+# preserve_order: rewriting Claude Code's settings.json keeps the user's key order.
+serde_json = { version = "1", features = ["preserve_order"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["time", "process", "io-util", "macros", "sync"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+dirs = "5"
+getrandom = "0.3"
+user-idle = "0.6"
+# Edits Codex's config.toml losslessly (comments, layout, other keys kept).
+toml_edit = "0.25.21"
+chacha20poly1305 = "0.11.0"
+# Shared-folder sync: the files are encrypted with the sync key; a pairing
+# code locks the key with a slow key derivation (PBKDF2).
+pbkdf2 = { version = "0.13.0", features = ["hmac", "sha2"] }
+base64 = "0.22"
+tauri-plugin-dialog = "2"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+tauri-plugin-updater = "2"
+
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Already in the tree via Tauri; reads the relay key from Credential Manager.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Already in the tree via Tauri; used to seed the menu bar icon's position.
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSUserDefaults", "NSString"] }

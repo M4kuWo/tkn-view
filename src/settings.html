@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TKN View settings</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="settings.css" />
+</head>
+<body>
+  <main class="panel settings" id="panel">
+    <header class="titlebar" data-tauri-drag-region>
+      <span class="title" id="title" data-tauri-drag-region></span>
+      <button id="close" class="icon" title="Close (Esc)"></button>
+    </header>
+    <p id="error" class="error banner" hidden></p>
+
+    <section class="group">
+      <h2>Accounts</h2>
+      <div id="accounts" class="accounts"></div>
+      <p class="hint">An account appears by itself after one message in Claude Code or one Codex turn. The arrows set the order of the cards.</p>
+    </section>
+
+    <section class="group">
+      <h2>Connections</h2>
+      <div id="connections" class="accounts"></div>
+      <p class="hint">Claude Code and Codex hand their limits to TKN View through a small hook in their settings. Connect shows exactly what it adds and saves a backup first; Undo takes it out again.</p>
+      <p id="dev-build" class="hint warn" hidden></p>
+    </section>
+
+    <section class="group" id="removed-group" hidden>
+      <h2>Removed</h2>
+      <div id="removed" class="accounts"></div>
+    </section>
+
+    <section class="group">
+      <h2>Another Claude login on this computer</h2>
+      <p class="hint">Claude Code keeps each login in its own config folder (<code>CLAUDE_CONFIG_DIR</code>). Add that folder so its usage is read too.</p>
+      <div id="dirs" class="dirs"></div>
+      <form id="add-dir" class="add">
+        <input id="dir" spellcheck="false" placeholder="Folder, e.g. C:\Users\you\.claude-work" />
+        <button type="submit" class="btn">Add</button>
+      </form>
+      <p id="dir-error" class="error" hidden></p>
+    </section>
+
+    <section class="group" id="sync-group">
+      <h2>Sync between computers</h2>
+      <div id="sync"></div>
+      <div class="sync-prefs">
+        <label class="field-label" for="device-name">This computer's name</label>
+        <input id="device-name" class="wide" spellcheck="false" placeholder="Name, e.g. Work MacBook" />
+        <p class="hint">Shown on your other computers instead of “Other computer”. Leave it empty to send no name.</p>
+        <label class="check"><input type="checkbox" id="sync-names" /><span class="box"></span>Sync names between computers</label>
+        <label class="check"><input type="checkbox" id="sync-order" /><span class="box"></span>Sync order</label>
+        <label class="check"><input type="checkbox" id="sync-titles" /><span class="box"></span>Share session titles</label>
+        <p id="sync-hint" class="hint"></p>
+      </div>
+    </section>
+
+    <section class="group" id="stats-group">
+      <h2>Stats</h2>
+      <label class="check"><input type="checkbox" id="model-titles" /><span class="box"></span>Name untitled sessions with Claude</label>
+      <p class="hint">When Claude Code gives a session no title, it's named after the files it changed or the services it used. With this on, Claude (Haiku) names it instead from its first three prompts, once the session has been quiet for 30 minutes. That sends those prompts to Claude again and uses a tiny part of that account's limit (about $0.0004 per title at list price, at most 40 a day).</p>
+    </section>
+
+    <section class="group" id="about-group">
+      <h2>About and updates</h2>
+      <div id="about"></div>
+    </section>
+  </main>
+  <script src="logos.js"></script>
+  <script src="settings.js"></script>
+</body>
+</html>

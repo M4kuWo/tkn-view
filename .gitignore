@@ -1,0 +1,8 @@
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+.DS_Store
+
+# Screen test output
+tests/ui/results/
+tests/ui/shots/

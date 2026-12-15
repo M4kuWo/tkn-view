@@ -1,0 +1,21 @@
+{
+  "name": "tknview",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "tauri dev --features dev-app --config src-tauri/tauri.dev-app.conf.json",
+    "demo": "cross-env TKN_DEMO=1 tauri dev --features dev-app --config src-tauri/tauri.dev-app.conf.json",
+    "build": "tauri build",
+    "build:dev": "tauri build --features dev-app --config src-tauri/tauri.dev-app.conf.json",
+    "icons": "python3 tools/make_icons.py && tauri icon src-tauri/icons/app-source.png && tauri icon src-tauri/icons-dev/app-source.png -o src-tauri/icons-dev",
+    "test": "npm run test:rust && npm run test:ui",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml && cargo test --manifest-path src-tauri/Cargo.toml --features dev-app",
+    "test:ui": "playwright test",
+    "test:e2e": "node tests/e2e/run.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "@tauri-apps/cli": "^2",
+    "cross-env": "^10.1.0"
+  }
+}

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TKN View stats</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="settings.css" />
+  <link rel="stylesheet" href="stats.css" />
+</head>
+<body>
+  <main class="panel settings stats" id="panel">
+    <header class="titlebar" data-tauri-drag-region>
+      <span class="title" id="title" data-tauri-drag-region></span>
+      <button id="close" class="icon" title="Close (Esc)"></button>
+    </header>
+    <p id="error" class="error banner" hidden></p>
+    <div id="body"></div>
+  </main>
+  <script src="logos.js"></script>
+  <script src="stats.js"></script>
+</body>
+</html>

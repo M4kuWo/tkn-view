@@ -1,0 +1,166 @@
+//! Readings written by `tools/push/tknview_push.py` (Claude Code status line)
+//! under ~/.tknview/latest/, and the Codex "turn finished" hint.
+
+use super::{Reading, Used};
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use std::path::PathBuf;
+
+fn state_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".tknview"))
+}
+
+fn unix(v: &Value) -> Option<DateTime<Utc>> {
+    v.as_i64().and_then(|s| DateTime::from_timestamp(s, 0))
+}
+
+fn used(v: &Value) -> Option<Used> {
+    Some(Used { used_percent: v.get("used_percent")?.as_f64()?, resets_at: unix(&v["resets_at"]) })
+}
+
+/// Every Claude reading on disk, with the config folder it came from.
+pub fn read_all() -> Vec<(Reading, Option<PathBuf>)> {
+    let Some(dir) = state_dir().map(|d| d.join("latest")) else { return vec![] };
+    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("claude-"))
+        .filter_map(|e| {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            if v["provider"] != "claude" {
+                return None;
+            }
+            let reading = Reading {
+                provider: "claude".into(),
+                email: v["account"].as_str()?.to_string(),
+                source: "statusline".into(),
+                observed_at: unix(&v["observed_at"])?,
+                session: used(&v["session"]),
+                weekly: used(&v["weekly"]),
+                plan: None,
+                free_resets: None,
+                remote: None,
+            };
+            let dir = v["config_dir"].as_str().map(PathBuf::from);
+            Some((reading, dir))
+        })
+        .collect()
+}
+
+/// Claude readings the hook kept over time (`hooks::append_history`), from
+/// the history files that changed since the last call: so readings taken
+/// while the app wasn't running still count. Lines older than `days` are
+/// skipped.
+pub fn history(days: i64) -> Vec<Reading> {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<(PathBuf, std::time::SystemTime, u64)>> = Mutex::new(vec![]);
+    let Some(dir) = state_dir() else { return vec![] };
+    history_in(&dir, days, &mut SEEN.lock().unwrap())
+}
+
+fn history_in(dir: &std::path::Path, days: i64, seen: &mut Vec<(PathBuf, std::time::SystemTime, u64)>) -> Vec<Reading> {
+    use std::time::SystemTime;
+    let Ok(entries) = std::fs::read_dir(dir.join("history")) else { return vec![] };
+    let oldest = Utc::now() - chrono::Duration::days(days);
+    let mut out = vec![];
+    let mut present = vec![];
+    for e in entries.flatten() {
+        present.push(e.path());
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(key) = name.strip_prefix("claude-").and_then(|n| n.strip_suffix(".jsonl")) else { continue };
+        let path = e.path();
+        let Ok(meta) = e.metadata() else { continue };
+        let stamp = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
+        if seen.iter().any(|(p, m, l)| *p == path && (*m, *l) == stamp) {
+            continue;
+        }
+        // The account: from the same key's latest reading (the e-mail stays
+        // out of the history lines).
+        let latest = dir.join("latest").join(format!("claude-{key}.json"));
+        let Some(email) = std::fs::read_to_string(latest)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["account"].as_str().map(String::from))
+        else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            let Some(at) = unix(&v["at"]).filter(|t| *t >= oldest) else { continue };
+            out.push(Reading {
+                provider: "claude".into(),
+                email: email.clone(),
+                source: "statusline".into(),
+                observed_at: at,
+                session: used(&v["session"]),
+                weekly: used(&v["weekly"]),
+                plan: None,
+                free_resets: None,
+                remote: None,
+            });
+        }
+        seen.retain(|(p, _, _)| *p != path);
+        seen.push((path, stamp.0, stamp.1));
+    }
+    seen.retain(|(p, _, _)| present.contains(p)); // files gone: forgotten
+    out
+}
+
+/// Unix time of the last Codex turn (0 if none).
+pub fn codex_hint_at() -> i64 {
+    state_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("codex-hint.json")).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["at"].as_i64())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn readings_the_hook_kept_come_in_once_with_their_own_times() {
+        let mut b = [0u8; 6];
+        let _ = getrandom::fill(&mut b);
+        let dir = std::env::temp_dir().join(format!("tknview-hist-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()));
+        let now = Utc::now().timestamp();
+        let w = |u: f64| json!({ "used_percent": u, "resets_at": now + 3600 });
+        let file = dir.join("history").join("claude-abc.jsonl");
+        let reading = |at: i64, u: f64| json!({ "observed_at": at, "session": w(u), "weekly": w(u) });
+        crate::hooks::append_history(&file, &reading(now - 900, 4.0));
+        crate::hooks::append_history(&file, &reading(now - 840, 4.0)); // same, a minute later: not kept
+        crate::hooks::append_history(&file, &reading(now - 600, 4.0)); // same, 5 minutes on: kept
+        crate::hooks::append_history(&file, &reading(now - 590, 5.0)); // changed: kept
+        crate::hooks::append_history(&file, &reading(now - 20 * 86400, 1.0)); // (out of order, old)
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 4);
+        let mut seen = vec![];
+        // Without the key's latest reading there's no account: nothing.
+        assert!(history_in(&dir, 8, &mut seen).is_empty());
+        std::fs::create_dir_all(dir.join("latest")).unwrap();
+        std::fs::write(dir.join("latest").join("claude-abc.json"), json!({ "account": "someone@example.com" }).to_string()).unwrap();
+        seen.clear();
+        let got = history_in(&dir, 8, &mut seen);
+        let times: Vec<i64> = got.iter().map(|r| r.observed_at.timestamp()).collect();
+        assert_eq!(times, vec![now - 900, now - 600, now - 590]); // the old one is past 8 days
+        assert_eq!(got[2].weekly.as_ref().unwrap().used_percent, 5.0);
+        assert!(got.iter().all(|r| r.source == "statusline" && r.email == "someone@example.com" && r.remote.is_none()));
+        // Unchanged since: nothing read again.
+        assert!(history_in(&dir, 8, &mut seen).is_empty());
+        // A line cut off (a hook stopped mid-write) doesn't swallow the next.
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{text}{{\"at\":")).unwrap();
+        crate::hooks::append_history(&file, &reading(now - 300, 6.0));
+        let last = std::fs::read_to_string(&file).unwrap().lines().last().unwrap().to_string();
+        assert!(serde_json::from_str::<Value>(&last).is_ok(), "{last}");
+        // A file over the cap keeps its newer half.
+        let big: String = (0..6000).map(|i| format!("{}\n", json!({ "at": now - 6000 + i, "session": w(1.0), "weekly": w(i as f64) }))).collect();
+        std::fs::write(&file, &big).unwrap();
+        crate::hooks::append_history(&file, &reading(now, 99.0));
+        let lines = std::fs::read_to_string(&file).unwrap().lines().count();
+        assert!(lines > 2900 && lines < 3100, "{lines}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Set up your sync server</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="settings.css" />
+</head>
+<body>
+  <main class="panel settings guide" id="panel">
+    <header class="titlebar" data-tauri-drag-region>
+      <span class="title" id="title" data-tauri-drag-region></span>
+      <button id="close" class="icon" title="Close (Esc)"></button>
+    </header>
+    <p id="error" class="error banner" hidden></p>
+
+    <section class="group intro">
+      <h2>Your own sync server</h2>
+      <p>A tiny server (we call it a <b>relay</b>) on <b>your own</b> free Cloudflare account. Your computers send their usage numbers there and read each other's; nothing else goes in it, and nobody else runs it. About 10 minutes, once.</p>
+    </section>
+
+    <section class="group ai">
+      <h2>Let an AI assistant do it</h2>
+      <p>If you use an AI coding assistant (Claude Code, Codex…), it can do steps 2 to 4 for you. Copy these instructions into it. You still make the Cloudflare account (step 1), approve its login in your browser, and press Start syncing (step 5).</p>
+      <div class="buttons"><button class="btn primary" id="copy-ai">Copy instructions</button><button class="btn" id="show-ai">Show them</button></div>
+      <pre id="ai-text" class="ai-text" hidden></pre>
+    </section>
+
+    <section class="group">
+      <ol class="steps big">
+        <li><b>Create a free Cloudflare account.</b> If you already have one at work, use a private browser window so the relay lands in your personal account.
+          <div><button class="btn link-btn" data-link="cloudflare">Open cloudflare.com</button></div></li>
+        <li><b>Install Node.js</b> (version 22 or newer), if it isn't on this computer yet.
+          <div><button class="btn link-btn" data-link="node">Open nodejs.org</button></div></li>
+        <li><b>Save the server's files.</b> TKN View puts them in a “TKN View sync server” folder in Downloads and opens it.
+          <div><button class="btn primary" id="save">Save the files</button></div>
+          <p id="saved" class="saved" hidden></p></li>
+        <li><b>Put it online.</b> Open a terminal in that folder (<span id="terminal-how"></span>) and run these, one at a time:
+          <div class="cmds" id="cmds"></div>
+          <p class="muted"><code>wrangler login</code> opens the browser: approve it in the account from step 1. The first deploy asks you to pick a name for your workers.dev address.</p></li>
+        <li><b>Start syncing.</b> The deploy ends with an address like <code>https://tknview-relay.<i>you</i>.workers.dev</code>. Paste it in Settings → Sync → Your own sync server and press <b>Start syncing</b> straight away: the first computer to do that gives the server its secret key.</li>
+      </ol>
+    </section>
+
+    <section class="group">
+      <h2>If something goes wrong</h2>
+      <p class="hint"><b>“This relay is already set up”</b>: it was set up before (maybe by you on another computer). Join it instead, with a pairing code from that computer. If it wasn't you, delete the worker in Cloudflare and deploy again.</p>
+      <p class="hint"><b>Too much?</b> A shared folder (OneDrive, iCloud Drive, Dropbox, Google Drive) needs no server at all: Settings → Sync → A shared folder.</p>
+      <p class="hint"><b>npx isn't found</b>: Node.js isn't installed, or the terminal was open before it was; open a new one.</p>
+      <p class="hint">The free plan is far more than TKN View needs: a few requests a minute per computer.</p>
+    </section>
+  </main>
+  <script src="logos.js"></script>
+  <script src="guide.js"></script>
+</body>
+</html>

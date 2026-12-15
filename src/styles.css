@@ -1,0 +1,213 @@
+:root {
+  --bg: #0d0f13;
+  --card: #1a1d23;
+  --track: #353a45;
+  --text: #f4f5f7;
+  --muted: #a9afba;
+  --green: #5cf096;
+  --amber: #ffbf3c;
+  --red: #ff4d55;
+  --claude: #f26b3a;
+  --font: ui-rounded, "SF Pro Rounded", -apple-system, "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  background: transparent; /* the panel draws its own rounded background */
+  color: var(--text);
+  font-family: var(--font);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
+  overflow: hidden;
+}
+
+/* Scrollbars: one style for every scroller in every window. A thin rounded
+   thumb in the track colour on no track, inset from the panel's rounded
+   corners, no arrow buttons. WebKit (macOS) and WebView2 (Windows) draw it from
+   the ::-webkit-scrollbar rules. Only an engine without them gets the standard
+   properties: in Chromium, scrollbar-color would turn the ::-webkit-scrollbar
+   rules off, and WebKit ignores it, falling back to the light system bar. */
+::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-track:vertical { margin: 14px 0; }
+::-webkit-scrollbar-track:horizontal { margin: 0 10px; }
+::-webkit-scrollbar-thumb {
+  background-color: var(--track);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  border-radius: 999px;
+  min-height: 32px;
+}
+::-webkit-scrollbar-thumb:hover { background-color: #4a505d; }
+::-webkit-scrollbar-thumb:active { background-color: #5a616f; }
+::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
+}
+
+/* Browser preview (no Tauri): give the page a background and centre the panel. */
+body.preview { background: #2a2d33; min-height: 100vh; display: grid; place-items: center; overflow: auto; }
+
+.panel {
+  width: 440px;
+  background: var(--bg);
+  border-radius: 16px;
+  padding: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.cards { display: flex; flex-direction: column; gap: 8px; }
+
+/* TKN View logo: mark + wordmark side by side (settings title, panel top). */
+.tkn-logo { display: inline-flex; align-items: center; gap: 8px; pointer-events: none; }
+.tkn-mark { width: 22px; height: 15px; display: block; }
+.tkn-word { font-weight: 800; font-size: 14px; letter-spacing: 0.01em; white-space: nowrap; }
+.tkn-word b { color: var(--green); font-weight: inherit; }
+.tkn-word i { color: var(--amber); font-style: normal; }
+/* Panel: a slim bar above the cards (on trial, user 2026-12-11). */
+.brandbar { display: flex; align-items: center; padding: 2px 6px 8px; }
+
+/* Every card has the same fixed layout in every state (user, 2026-12-10):
+   brand | S row / W row, then one bottom line. Nothing appears, disappears
+   or wraps, so cards never change size and columns never shift. */
+:root { --row-h: 28px; --row-gap: 10px; --cap-top: 8px; --foot-h: 15px; }
+
+.card {
+  background: var(--card);
+  border-radius: 14px;
+  padding: 10px 14px 9px 8px;
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  grid-template-rows: auto var(--foot-h);
+  column-gap: 6px;
+  row-gap: 6px;
+}
+
+/* Brand lines up with the rows (reference design): the icon's top meets the
+   top of the "S", the alias is centred on the W row. */
+.brand {
+  display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+}
+.brand svg { width: 34px; height: 34px; margin-top: var(--cap-top); }
+.brand .label {
+  font-weight: 700; font-size: 15px; letter-spacing: 0.02em; white-space: nowrap;
+  line-height: 15px; margin-bottom: calc((var(--row-h) - 15px) / 2);
+}
+
+.rows { display: flex; flex-direction: column; gap: var(--row-gap); }
+
+.row {
+  display: grid;
+  grid-template-columns: 18px 1fr 66px 70px;
+  align-items: center;
+  gap: 8px;
+  height: var(--row-h);
+}
+.row .key { font-weight: 700; font-size: 15px; text-align: center; }
+
+.bar { height: 10px; border-radius: 999px; background: var(--track); overflow: hidden; position: relative; }
+.bar > i { display: block; height: 100%; border-radius: 999px; transition: width 0.6s ease, background 0.6s ease; }
+/* No number for this window: a greyed, dashed bar in the same place. */
+.bar.dashed::after {
+  content: ""; position: absolute; left: 12px; right: 12px; top: 4px; height: 2px;
+  background: repeating-linear-gradient(90deg, #5d6472 0 12px, transparent 12px 22px);
+}
+
+.pct { font-weight: 700; font-size: 24px; text-align: right; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.row.empty .pct { color: var(--muted); }
+
+.reset { text-align: center; line-height: 1.05; color: var(--muted); font-weight: 600; font-variant-numeric: tabular-nums; }
+.reset .main { font-size: 14px; }
+.reset .day { font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; margin-top: 2px; }
+.reset.waiting { color: var(--amber); }
+
+.green { background: var(--green); }
+.amber { background: var(--amber); }
+.red   { background: var(--red); }
+
+/* Bottom line: source + age on the left, status on the right; one line,
+   cut with "…" (full text on hover). */
+.foot {
+  grid-column: 1 / -1;
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  height: var(--foot-h); padding-left: 10px;
+  font-size: 11.5px; line-height: var(--foot-h); white-space: nowrap;
+}
+.foot .meta { color: var(--muted); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.foot .meta.old { color: var(--amber); }
+.foot .note { font-weight: 600; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; max-width: 60%; }
+.foot .note.warn { color: var(--amber); }
+.foot .note.bad { color: var(--red); }
+
+/* "No accounts yet" */
+.notice { color: var(--muted); font-size: 13px; line-height: 1.35; padding: 6px 0; grid-column: 1 / -1; }
+.notice b { color: var(--text); display: block; font-size: 14px; margin-bottom: 2px; }
+.notice .first-settings {
+  display: block; margin-top: 9px; font: inherit; font-size: 12.5px; font-weight: 700; cursor: pointer;
+  color: var(--bg); background: var(--green); border: 0; border-radius: 8px; padding: 5px 12px;
+}
+.notice .first-settings:hover { background: #7af5ab; }
+
+/* Data older than 3 polls: dim everything */
+.stale .card { opacity: 0.45; }
+
+.footer {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 8px 6px 2px; color: var(--muted); font-size: 12px;
+}
+.status::before { content: "●"; margin-right: 6px; color: var(--green); }
+.stale .status::before { color: var(--amber); }
+.paused .status::before { content: "⏸"; color: var(--amber); }
+.dev-tag {
+  margin-left: 8px; padding: 1px 6px; border-radius: 6px; font-size: 10.5px; font-weight: 800;
+  letter-spacing: 0.04em; color: var(--bg); background: #ff5faf;
+}
+.actions { display: flex; gap: 6px; }
+.actions button {
+  font: inherit; font-size: 12px; font-weight: 600; color: var(--muted);
+  background: var(--card); border: 0; border-radius: 8px; padding: 4px 10px; cursor: pointer;
+}
+.actions button:hover { color: var(--text); background: #252932; }
+.actions button.icon { padding: 4px 7px; display: inline-flex; align-items: center; }
+.actions button.icon svg {
+  width: 15px; height: 15px; fill: none; stroke: currentColor;
+  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+}
+.pinned #lock { color: var(--amber); }
+#move { display: none; cursor: grab; }
+.pinned #move { display: inline-flex; }
+.spin { display: inline-block; animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* A newer version is out: one click installs it and restarts. */
+.actions button.update, .actions button.update:hover { color: var(--bg); background: var(--green); }
+.actions button.update:disabled { opacity: 0.6; cursor: default; }
+
+/* Paused: the resume button stays lit, also under the mouse. */
+.actions button.on, .actions button.on:hover { color: var(--bg); background: var(--amber); }
+
+/* A card opens its account's stats. */
+.card[data-id] { cursor: pointer; }
+.card[data-id]:hover { background: #1e2128; }
+
+/* Free resets banked (Codex): a badge on the logo's corner; it never moves
+   anything else on the card. */
+.brand .logo { position: relative; display: block; }
+.free-resets {
+  position: absolute; right: -14px; top: calc(var(--cap-top) - 6px);
+  display: inline-flex; align-items: center; gap: 1px; height: 16px; padding: 0 4px 0 3px;
+  border-radius: 8px; background: #1f3a2b; border: 1px solid #2f6b47; color: var(--green);
+  font-size: 10.5px; font-weight: 800; line-height: 1; cursor: default;
+}
+.free-resets .fr-tip {
+  display: none; position: absolute; left: 0; top: calc(100% + 6px); z-index: 20;
+  flex-direction: column; gap: 3px; width: max-content; max-width: 260px; padding: 7px 9px;
+  background: #2a2f38; border: 1px solid #3a404b; border-radius: 8px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  color: var(--muted); font-size: 11.5px; font-weight: 500; line-height: 1.35; white-space: normal;
+}
+.free-resets .fr-tip strong { color: var(--text); font-weight: 700; }
+.free-resets:hover .fr-tip, .free-resets:focus .fr-tip { display: flex; }
+.free-resets svg { width: 10px; height: 10px; margin: 0; fill: none; stroke: currentColor; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
