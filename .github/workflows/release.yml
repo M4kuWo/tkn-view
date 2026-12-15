@@ -90,6 +90,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          # The CLI is a dependency, not an npm script called "tauri".
+          tauriScript: npx tauri
           releaseId: ${{ needs.draft.outputs.id }}
           args: --config src-tauri/tauri.release.conf.json ${{ matrix.args }}
           includeUpdaterJson: true
