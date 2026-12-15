@@ -50,7 +50,16 @@ jobs:
             gh release create "$TAG" --draft --verify-tag --title "TKN View ${TAG#v}" --notes-file notes.md
           fi
           [ "$(gh release view "$TAG" --json isDraft -q .isDraft)" = true ] || { echo "$TAG is already published: nothing to do"; exit 1; }
-          echo "id=$(gh api "repos/$GITHUB_REPOSITORY/releases" -q ".[] | select(.tag_name==\"$TAG\") | .id")" >> "$GITHUB_OUTPUT"
+          # Read straight from the release: a list of releases may not show
+          # a draft made a moment ago, and an empty id makes the builds
+          # skip their uploads.
+          for i in 1 2 3 4 5; do
+            id=$(gh release view "$TAG" --json databaseId -q .databaseId 2>/dev/null || true)
+            [ -n "$id" ] && break
+            sleep 5
+          done
+          [ -n "$id" ] || { echo "can't find the draft release of $TAG: nothing built"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
   build:
     needs: draft
@@ -67,6 +76,10 @@ jobs:
             targets: aarch64-apple-darwin,x86_64-apple-darwin
     runs-on: ${{ matrix.platform }}
     steps:
+      - name: The draft release is known (else the build would upload nothing)
+        shell: bash
+        run: '[ -n "${{ needs.draft.outputs.id }}" ] || { echo "no draft release id: nothing built"; exit 1; }'
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
