@@ -6,6 +6,7 @@ mod control;
 mod flavor;
 mod guide;
 mod hooks;
+mod menubar;
 mod model;
 mod providers;
 mod reqlog;
@@ -134,6 +135,7 @@ struct SettingsView {
     sync_order: bool,
     sync_titles: bool,
     model_titles: bool,
+    menu_bar_account: String,
     relay_on: bool,
     max_label: usize,
     sync: SyncView,
@@ -215,6 +217,7 @@ async fn get_settings(state: tauri::State<'_, AppState>) -> Result<SettingsView,
         sync_order: cfg.sync_order,
         sync_titles: cfg.share_session_titles,
         model_titles: cfg.model_titles,
+        menu_bar_account: cfg.menu_bar_account.clone(),
         relay_on: !relay_url.is_empty(),
         max_label: config::MAX_LABEL,
         sync: SyncView {
@@ -853,6 +856,19 @@ async fn set_sync(app: AppHandle, names: bool, order: bool, titles: bool) -> Res
     .await
 }
 
+/// Which account the menu bar number shows ("" = first card, "*" = lowest).
+#[tauri::command]
+async fn set_menu_bar_account(app: AppHandle, account: String) -> Result<(), String> {
+    if account.len() > 200 {
+        return Err("That isn't an account".into());
+    }
+    edit_config(&app, move |cfg| {
+        cfg.menu_bar_account = account;
+        Ok(())
+    })
+    .await
+}
+
 /// Name untitled sessions with a small model (`stats::namer`).
 #[tauri::command]
 async fn set_model_titles(app: AppHandle, on: bool) -> Result<(), String> {
@@ -1229,26 +1245,24 @@ async fn refresh(app: &AppHandle) {
     drop(store);
 }
 
-/// Lowest "% left" across all healthy accounts, shown next to the icon on macOS.
+/// The chosen account's lower window next to the icon on macOS, and in
+/// the tooltip (`menubar`).
 fn update_tray_title(app: &AppHandle, snap: &Snapshot, cfg: &Config) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else { return };
-    let lowest = snap
-        .accounts
-        .iter()
-        .filter(|a| matches!(a.status, Status::Ok))
-        .flat_map(|a| [a.session.as_ref(), a.weekly.as_ref()])
-        .flatten()
-        .map(|w| w.left)
-        .fold(None::<f64>, |m, x| Some(m.map_or(x, |m| m.min(x))));
-    let title = match (cfg.menu_bar_percent, lowest) {
-        (true, Some(v)) => Some(format!("{:.0}%", v)),
+    let shown = menubar::pick(snap, &cfg.menu_bar_account);
+    let title = match (cfg.menu_bar_percent, &shown) {
+        (true, Some(s)) => Some(s.title()),
         _ => None,
     };
     let _ = tray.set_title(title);
     let name = flavor::NAME;
-    let _ = tray.set_tooltip(Some(match (&snap.paused, lowest) {
+    // The number is a menu bar thing (macOS); the Windows tray shows only
+    // the icon, and its tooltip only the name (and whether it's paused).
+    #[cfg(not(target_os = "macos"))]
+    let shown: Option<menubar::Shown> = None;
+    let _ = tray.set_tooltip(Some(match (&snap.paused, shown) {
         (Some(why), _) => format!("{name}: {}", why.to_lowercase()),
-        (None, Some(v)) => format!("{name}: lowest {:.0}% left", v),
+        (None, Some(s)) => format!("{name}: {}", s.tooltip()),
         (None, None) => name.to_string(),
     }));
 }
@@ -1485,6 +1499,7 @@ pub fn run() {
             set_order,
             set_sync,
             set_model_titles,
+            set_menu_bar_account,
             set_device_name,
             get_connections,
             set_connection,

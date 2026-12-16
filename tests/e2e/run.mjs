@@ -397,6 +397,31 @@ test("session titles: sharing is on by default; both title switches are saved", 
   await eventually(() => assert.notEqual(config().model_titles, true)); // off is left out of the file
 });
 
+// The control is shown on macOS only (Windows has no number by the tray
+// icon); the command and the saved setting are the same everywhere.
+test("menu bar: the first card by default; an account or the lowest of all is saved", async () => {
+  assert.equal(await run(() => document.getElementById("menubar-group").hidden), true);
+  const choose = (value) => run((v) => {
+    const s = document.getElementById("menu-bar-account");
+    s.value = v;
+    s.dispatchEvent(new Event("change", { bubbles: true }));
+  }, value);
+  assert.equal(config().menu_bar_account ?? "", "");
+  assert.equal(await run(() => document.getElementById("menu-bar-account").value), "");
+  const values = await run(() => [...document.getElementById("menu-bar-account").options].map((o) => o.value));
+  assert.equal(values[0], "");
+  assert.equal(values.at(-1), "*");
+  await choose("*");
+  await eventually(() => assert.equal(config().menu_bar_account, "*"));
+  const account = values.find((v) => v && v !== "*");
+  if (account) {
+    await choose(account);
+    await eventually(() => assert.equal(config().menu_bar_account, account));
+  }
+  await choose("");
+  await eventually(() => assert.equal(config().menu_bar_account ?? "", "")); // the default is left out of the file
+});
+
 test("a config folder that doesn't exist is refused", async () => {
   await type("#dir", path.join(configDir, "missing"));
   await click("#add-dir button");

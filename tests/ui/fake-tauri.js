@@ -66,6 +66,7 @@
       fake.settings.accounts.sort((x, y) => ids.indexOf(x.id) - ids.indexOf(y.id));
       settingsChanged();
     },
+    set_menu_bar_account: ({ account }) => Object.assign(fake.settings, { menu_bar_account: account }),
     set_model_titles: ({ on }) => Object.assign(fake.settings, { model_titles: on }),
     set_sync: ({ names, order, titles }) => Object.assign(fake.settings, { sync_names: names, sync_order: order, sync_titles: titles }),
     set_device_name: ({ name }) => {

@@ -5,6 +5,13 @@ subscription account, how much is **left** of the 5-hour session and weekly
 limits, and when each resets. It works across several computers and several
 accounts (e.g. a work and a personal Claude, plus Codex).
 
+<p align="center">
+  <img src="screenshots/panel.png" width="400" alt="The panel: one card per account, with the 5-hour (S) and weekly (W) limits left and when each resets">
+  &nbsp;
+  <img src="screenshots/stats.png" width="400" alt="Stats: this week's share of the weekly limit, by day and by project">
+</p>
+<p align="center"><sub>Sample data.</sub></p>
+
 ## Is it for you?
 
 TKN View is built for people who use their subscription mainly through
@@ -25,6 +32,15 @@ computer, so:
 
 - **One card per account**: session (S) and weekly (W) limits left, with reset
   countdowns, and which computer the numbers came from.
+- **In the menu bar or tray**: one click opens the panel. On macOS the
+  number next to the icon follows one account you pick, marked S or W for
+  its lower window.
+- **Stats: where the usage went**: per account, for the 5-hour window, the
+  week, a day or longer, split by project, session, model, effort and
+  computer, as a share of the limit, an estimated cost at API list prices,
+  or tokens. Use from elsewhere (the Claude apps, cloud sessions, computers
+  without TKN View) shows up as "Outside TKN View". A heads-up appears when
+  a tool's logs change in a way that could make the numbers wrong.
 - **Reads only official local sources**: Claude Code's status line and its
   saved `/usage` result, and Codex's `codex app-server`. TKN View holds no
   login of its own, reads no tokens, and never probes a provider to find its

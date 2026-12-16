@@ -24,6 +24,27 @@ pub struct Used {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
+/// Reset times this close apart are the same window (a source may round).
+const SAME_WINDOW: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Is `new` behind `old` for the same limit: an earlier window, or the
+/// same window with less used? Within a window usage only goes up, so it
+/// is then an old figure reported late. Every open Claude Code terminal
+/// redraws its status line with the last numbers *it* saw, so an idle one
+/// keeps sending a week's usage from days ago (and a 5-hour window that
+/// already ended). Used for Claude only: Codex's numbers come from one
+/// place, and a free reset may lower its usage inside a window.
+/// showed 97% of the week left instead of 61% and "Session reset"; its
+/// status-line readings went 31, 3, 31, 34, 3 within one week.
+pub fn behind(new: &Used, old: &Used) -> bool {
+    match (new.resets_at, old.resets_at) {
+        (Some(n), Some(o)) if n < o - SAME_WINDOW => true,
+        (Some(n), Some(o)) if (n - o).abs() <= SAME_WINDOW => new.used_percent < old.used_percent,
+        (None, None) => new.used_percent < old.used_percent,
+        _ => false,
+    }
+}
+
 /// What one source saw for one account at one moment.
 #[derive(Debug, Clone)]
 pub struct Reading {
@@ -104,9 +125,20 @@ impl Store {
             None => r.source.clone(),
         };
         let key = (r.account_id(), source);
+        let mut r = r;
         match self.readings.get(&key) {
             Some(old) if old.observed_at > r.observed_at => {}
-            _ => {
+            old => {
+                // A window this reading has behind the one kept stays as kept.
+                if let Some(old) = old.filter(|_| r.provider == "claude") {
+                    for (new_w, old_w) in [(&mut r.session, &old.session), (&mut r.weekly, &old.weekly)] {
+                        if let (Some(n), Some(o)) = (new_w.as_ref(), old_w.as_ref()) {
+                            if behind(n, o) {
+                                *new_w = Some(o.clone());
+                            }
+                        }
+                    }
+                }
                 self.readings.insert(key, r);
             }
         }
@@ -345,15 +377,24 @@ fn newest_free_resets(readings: &[&Reading]) -> Option<crate::model::FreeResets>
     readings.iter().filter(|r| r.free_resets.is_some()).max_by_key(|r| r.observed_at).and_then(|r| r.free_resets.clone())
 }
 
-/// Newest value of one window across all of an account's readings.
+/// One window's value across all of an account's readings: the furthest
+/// along (latest window, most used in it, `behind`), then the newest.
 fn newest_window<'a>(
     readings: &[&'a Reading],
     pick: impl Fn(&Reading) -> Option<&Used>,
 ) -> Option<(&'a Reading, Used)> {
-    readings
-        .iter()
-        .filter_map(|r| pick(r).map(|u| (*r, u.clone())))
-        .max_by_key(|(r, _)| r.observed_at)
+    let claude = readings.first().is_some_and(|r| r.provider == "claude");
+    readings.iter().filter_map(|r| pick(r).map(|u| (*r, u.clone()))).max_by(|(ra, a), (rb, b)| {
+        if !claude {
+            ra.observed_at.cmp(&rb.observed_at)
+        } else if behind(a, b) {
+            std::cmp::Ordering::Less
+        } else if behind(b, a) {
+            std::cmp::Ordering::Greater
+        } else {
+            ra.observed_at.cmp(&rb.observed_at)
+        }
+    })
 }
 
 /// What the displays show for each configured account.
@@ -544,6 +585,77 @@ mod tests {
         s.clear_source("relay"); // what a pull does before taking the new list
         assert_eq!(s.all().len(), 1);
         assert_eq!(s.all()[0].source, "statusline");
+    }
+
+    #[test]
+    fn an_idle_terminals_old_numbers_never_lower_the_card() {
+        // As seen 2026-12-15: an idle terminal reports the week at 3% and a
+        // 5-hour window that already ended, minutes after the real 31%.
+        let week_end = Utc::now() + chrono::Duration::days(3);
+        let w = |used: f64| Some(Used { used_percent: used, resets_at: Some(week_end) });
+        let mut good = reading("a@x.test", "statusline", 5, 20.0);
+        good.weekly = w(31.0);
+        let mut stale = reading("a@x.test", "statusline", 1, 50.0);
+        stale.session = Some(Used { used_percent: 50.0, resets_at: Some(Utc::now() - chrono::Duration::hours(3)) });
+        stale.weekly = w(3.0);
+        let mut s = Store::default();
+        s.put(good);
+        s.put(stale);
+        let snap = build_snapshot(&cfg_with("a@x.test"), &s);
+        let a = &snap.accounts[0];
+        assert_eq!(a.weekly.as_ref().unwrap().left, 69.0);
+        assert_eq!(a.session.as_ref().unwrap().left, 80.0);
+        assert_eq!(a.warning, None, "no \"Session reset\" from an old window");
+
+        // From another source too: the furthest-along figure wins.
+        let mut cache = reading("a@x.test", "usage-cache", 0, 20.0);
+        cache.weekly = w(3.0);
+        s.put(cache);
+        assert_eq!(build_snapshot(&cfg_with("a@x.test"), &s).accounts[0].weekly.as_ref().unwrap().left, 69.0);
+    }
+
+    #[test]
+    fn a_real_reset_still_shows_at_once() {
+        let mut s = Store::default();
+        s.put(reading("a@x.test", "statusline", 10, 90.0));
+        let mut next = reading("a@x.test", "statusline", 0, 2.0);
+        next.session = Some(Used { used_percent: 2.0, resets_at: Some(Utc::now() + chrono::Duration::hours(5)) });
+        s.put(next);
+        assert_eq!(build_snapshot(&cfg_with("a@x.test"), &s).accounts[0].session.as_ref().unwrap().left, 98.0);
+        // Same window, more used: the newer figure, as always.
+        let mut more = reading("a@x.test", "statusline", 0, 4.0);
+        more.session = Some(Used { used_percent: 4.0, resets_at: Some(Utc::now() + chrono::Duration::hours(5)) });
+        s.put(more);
+        assert_eq!(build_snapshot(&cfg_with("a@x.test"), &s).accounts[0].session.as_ref().unwrap().left, 96.0);
+    }
+
+    #[test]
+    fn codex_takes_its_newest_figure_even_if_lower() {
+        let mut s = Store::default();
+        let mut a = reading("c@x.test", "codex-app-server", 5, 40.0);
+        a.provider = "codex".into();
+        let mut b = reading("c@x.test", "codex-app-server", 0, 0.0); // a free reset
+        b.provider = "codex".into();
+        s.put(a);
+        s.put(b);
+        assert_eq!(s.all()[0].session.as_ref().unwrap().used_percent, 0.0);
+    }
+
+    fn cfg_with(email: &str) -> Config {
+        let mut cfg = Config::default();
+        cfg.accounts = vec![Account {
+            id: account_id("claude", email),
+            label: "A".into(),
+            provider: "claude".into(),
+            email: Some(email.into()),
+            share: true,
+            remote: false,
+            hidden: false,
+            label_at: 0,
+            label_by: String::new(),
+            source: String::new(),
+        }];
+        cfg
     }
 
     #[test]

@@ -59,8 +59,12 @@ pub struct Config {
     /// Seconds between provider checks (Codex app-server); local files are
     /// read every few seconds regardless.
     pub poll_seconds: u64,
-    /// Show the lowest "% left" next to the menu bar icon (macOS).
+    /// Show a "% left" next to the menu bar icon (macOS).
     pub menu_bar_percent: bool,
+    /// Whose "% left" (`menubar`): an account id, "" = the first card,
+    /// "*" = the lowest of all accounts.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub menu_bar_account: String,
     /// Show sample numbers instead of real data.
     pub demo: bool,
     pub green_above: f64,
@@ -120,6 +124,7 @@ impl Default for Config {
         Config {
             poll_seconds: 180,
             menu_bar_percent: true,
+            menu_bar_account: String::new(),
             demo: false,
             green_above: 50.0,
             red_below: 20.0,

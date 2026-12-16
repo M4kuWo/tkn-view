@@ -52,6 +52,7 @@ function settings() {
     sync_names: true,
     sync_titles: true,
     model_titles: false,
+    menu_bar_account: "",
     sync_order: false,
     relay_on: true,
     max_label: 12,

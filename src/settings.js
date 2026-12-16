@@ -239,6 +239,15 @@ function render() {
   document.getElementById("sync-order").checked = view.sync_order;
   document.getElementById("sync-titles").checked = view.sync_titles;
   document.getElementById("model-titles").checked = view.model_titles;
+  // The number next to the icon is macOS only; the Windows tray shows just the icon.
+  document.getElementById("menubar-group").hidden = !navigator.userAgent.includes("Mac");
+  const mb = document.getElementById("menu-bar-account");
+  const shown = view.accounts.filter((a) => !a.hidden);
+  mb.innerHTML =
+    `<option value="">First card (${esc(shown[0]?.label || "none yet")})</option>` +
+    shown.map((a) => `<option value="${esc(a.id)}">${esc(a.label)}</option>`).join("") +
+    `<option value="*">Lowest of all accounts (changes between them)</option>`;
+  mb.value = [...mb.options].some((o) => o.value === view.menu_bar_account) ? view.menu_bar_account : "";
   const on = !!syncState().method;
   document.getElementById("sync-hint").textContent = on
     ? "The newest change wins. Names you never changed stay as each computer named them. Session titles show in Stats on your other computers; turning it off takes them back."
@@ -517,6 +526,7 @@ function init() {
   document.getElementById("sync-order").addEventListener("change", sync);
   document.getElementById("sync-titles").addEventListener("change", sync);
   document.getElementById("model-titles").addEventListener("change", (e) => act("set_model_titles", { on: e.target.checked }));
+  document.getElementById("menu-bar-account").addEventListener("change", (e) => act("set_menu_bar_account", { account: e.target.value }));
 
   document.getElementById("sync").addEventListener("click", async (e) => {
     const b = e.target.closest("button");
@@ -643,6 +653,7 @@ const sample = {
   sync_order: false,
   sync_titles: true,
   model_titles: false,
+  menu_bar_account: "",
   relay_on: true,
   max_label: 12,
   sync: {
@@ -690,6 +701,7 @@ function previewCall(cmd, args) {
   if (cmd === "set_order") sample.accounts.sort((x, y) => args.ids.indexOf(x.id) - args.ids.indexOf(y.id));
   if (cmd === "set_device_name") sample.device_name = args.name.trim();
   if (cmd === "set_model_titles") sample.model_titles = args.on;
+  if (cmd === "set_menu_bar_account") sample.menu_bar_account = args.account;
   if (cmd === "set_sync") Object.assign(sample, { sync_names: args.names, sync_order: args.order, sync_titles: args.titles });
   if (cmd === "sync_setup" || cmd === "sync_join") {
     if (cmd === "sync_join" && !/^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/i.test(args.code)) throw "That pairing code doesn't look right: it's 12 letters and digits, like 7Q4M-K2XP-9RWD";

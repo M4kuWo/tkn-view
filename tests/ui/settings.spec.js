@@ -527,3 +527,37 @@ test.describe("about and updates", () => {
     await expect(about(page).locator("button")).toHaveCount(0);
   });
 });
+
+const MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+const WINDOWS = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)";
+const openSettings = (page) => open(page, "settings.html", { settings: settings(), connections: connections() });
+
+test.describe("menu bar (macOS)", () => {
+  test.use({ userAgent: MAC });
+  test.beforeEach(async ({ page }) => {
+    await openSettings(page);
+    await expect(page.locator("#accounts .acct")).toHaveCount(3);
+  });
+
+  test("first card by default; any shown account or the lowest can be picked", async ({ page }) => {
+    const mb = page.locator("#menu-bar-account");
+    await expect(mb).toHaveValue("");
+    const options = await mb.locator("option").allTextContents();
+    expect(options[0]).toMatch(/^First card \(/);
+    expect(options.at(-1)).toMatch(/^Lowest of all accounts/);
+    expect(options).not.toContain("Claude 3"); // a removed account isn't offered
+    await mb.selectOption({ label: "Office" });
+    expect((await calls(page, "set_menu_bar_account")).at(-1).args).toEqual({ account: "b" });
+    await mb.selectOption("*");
+    expect((await calls(page, "set_menu_bar_account")).at(-1).args).toEqual({ account: "*" });
+  });
+});
+
+test.describe("menu bar (Windows)", () => {
+  test.use({ userAgent: WINDOWS });
+  test("the Windows tray shows only the icon, so there's no menu bar choice", async ({ page }) => {
+    await openSettings(page);
+    await expect(page.locator("#accounts .acct")).toHaveCount(3);
+    await expect(page.locator("#menubar-group")).toBeHidden();
+  });
+});
