@@ -1,4 +1,5 @@
-//! Sample numbers matching the design mockup, for `npm run demo`.
+//! Sample numbers for `npm run demo`: one developer's day (a work and a
+//! personal Claude, plus Codex), the same story as the pages' previews.
 
 use super::{Reading, Used};
 use chrono::{Duration, Utc};
@@ -45,16 +46,17 @@ pub fn readings() -> Vec<Reading> {
         session: s,
         weekly: wk,
         plan: None,
-        // The sample Codex account has two free resets banked.
+        // The sample Codex account has a free reset banked.
         free_resets: (provider == "codex").then(|| crate::model::FreeResets {
-            available: 2,
-            expires: vec![start + Duration::days(13), start + Duration::days(40)],
+            available: 1,
+            expires: vec![start + Duration::days(13)],
         }),
         remote: None,
     };
     vec![
-        r(0, "claude", "demo-one@example.com", w(62.0, 135), w(84.0, 3 * 24 * 60 + 200)),
-        r(1, "claude", "demo-two@example.com", w(18.0, 250), w(37.0, 5 * 24 * 60 + 90)),
-        r(2, "codex", "demo-codex@example.com", w(45.0, 100), w(71.0, 6 * 24 * 60 + 23 * 60)),
+        // Work: a busy week; Personal: evenings and weekends; Codex: near its weekly limit.
+        r(0, "claude", "demo-one@example.com", w(38.0, 110), w(62.0, 2 * 24 * 60 + 23 * 60 + 50)),
+        r(1, "claude", "demo-two@example.com", w(13.0, 200), w(29.0, 5 * 24 * 60 + 90)),
+        r(2, "codex", "demo-codex@example.com", w(56.0, 100), w(83.0, 2 * 24 * 60 + 6 * 60 + 20)),
     ]
 }

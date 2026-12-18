@@ -1,23 +1,40 @@
-//! Sample stats for sample-data mode (`npm run demo`): made-up projects and
-//! sessions for the sample accounts over the last 30 days. No log is read.
+//! Sample stats for sample-data mode (`npm run demo`): one developer's last
+//! 30 days (work projects on weekdays, home projects in the evenings and at
+//! weekends) for the sample accounts. Made up; no log is read.
 
 use super::limits::{Observation, Window};
 use super::project::Project;
 use super::{Event, StatsFile, Tokens};
-use chrono::{DateTime, Duration, DurationRound, Utc};
+use chrono::{DateTime, Datelike, Duration, DurationRound, Timelike, Utc};
 
 /// The other computer in the sample (named in the window as "Work MacBook").
 pub const OTHER_COMPUTER: &str = "sample-mac";
 
 pub fn sample(me: &str, now: DateTime<Utc>) -> StatsFile {
     let mut f = StatsFile::default();
+    // Each account: its model, its projects (name, how often) and when its
+    // owner works (local hours, and whether weekends count).
+    struct Who {
+        provider: &'static str,
+        email: &'static str,
+        model: &'static str,
+        projects: &'static [(&'static str, u64)],
+        hours: (u32, u32),
+        weekends: bool,
+    }
     let accounts = [
-        ("claude", "demo-one@example.com", "claude-opus-5-5"),
-        ("claude", "demo-two@example.com", "claude-sonnet-5-5"),
-        ("codex", "demo-codex@example.com", "gpt-sample"),
+        Who { provider: "claude", email: "demo-one@example.com", model: "claude-opus-5-5", projects: &[("invoice-api", 5), ("customer-portal", 3)], hours: (9, 18), weekends: false },
+        Who { provider: "claude", email: "demo-two@example.com", model: "claude-sonnet-5-5", projects: &[("home-automation", 3), ("dotfiles", 1)], hours: (19, 23), weekends: true },
+        Who { provider: "codex", email: "demo-codex@example.com", model: "gpt-5-codex", projects: &[("invoice-api", 3), ("customer-portal", 2)], hours: (10, 17), weekends: false },
     ];
-    let projects = [("sample-app", 5u64), ("website", 3), ("api-server", 2), ("notes", 1)];
-    let titles = ["Fix the login form", "Add dark mode", "Speed up the build", "Write the release notes", "Tidy the settings page", "Find a flaky test"];
+    let titles = |project: &str| -> &'static [&'static str] {
+        match project {
+            "invoice-api" => &["Fix the flaky checkout test", "Add CSV export to reports", "Review the payments PR", "Retry failed webhooks", "Upgrade the database driver"],
+            "customer-portal" => &["Dark mode for the dashboard", "Speed up the search page", "Fix the date picker on Safari", "Add a billing history page"],
+            "home-automation" => &["Porch lights at sunset", "Read the boiler's temperature", "Notify me when the washer is done"],
+            _ => &["Tidy the shell prompt", "Sync the editor settings"],
+        }
+    };
     let mut seed: u64 = 7;
     let mut rnd = |n: u64| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -25,35 +42,46 @@ pub fn sample(me: &str, now: DateTime<Utc>) -> StatsFile {
     };
     let start = (now - Duration::days(30)).duration_trunc(Duration::hours(1)).unwrap_or(now);
     let mut session_no = 0;
-    for (ai, (provider, email, model)) in accounts.iter().enumerate() {
-        let account = crate::providers::account_id(provider, email);
+    for (ai, who) in accounts.iter().enumerate() {
+        let account = crate::providers::account_id(who.provider, who.email);
         let mut t = start + Duration::hours(ai as i64 * 3);
         while t < now {
+            // Only in the owner's hours: move to the next start of them.
+            let local = t.with_timezone(&chrono::Local);
+            let weekend = matches!(local.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun);
+            let (from, to) = who.hours;
+            if local.hour() < from || local.hour() >= to || (weekend && !who.weekends) {
+                let next = if local.hour() < from { local } else { local + Duration::days(1) };
+                let at = next.date_naive().and_hms_opt(from, (rnd(4) * 15) as u32, 0).and_then(|d| d.and_local_timezone(chrono::Local).single());
+                t = at.map(|d| d.with_timezone(&Utc)).unwrap_or(t + Duration::hours(1)).max(t + Duration::minutes(1));
+                continue;
+            }
             // A working session: a project, an hour or two of replies.
-            // Projects by weight: sample-app most often, notes least.
-            let mut pick = rnd(projects.iter().map(|(_, w)| w).sum());
-            let (name, weight) = *projects.iter().find(|(_, w)| if pick < *w { true } else { pick -= w; false }).unwrap_or(&projects[0]);
+            let mut pick = rnd(who.projects.iter().map(|(_, w)| w).sum());
+            let (name, weight) = *who.projects.iter().find(|(_, w)| if pick < *w { true } else { pick -= w; false }).unwrap_or(&who.projects[0]);
             session_no += 1;
             let session = format!("sample-{session_no}");
-            if *provider == "claude" {
-                f.stats.set_title(&session, titles[session_no % titles.len()]);
+            // Codex sessions have no titles here; one Claude session in seven is untitled.
+            if who.provider == "claude" && session_no % 7 != 0 {
+                let list = titles(name);
+                f.stats.set_title(&session, list[session_no % list.len()]);
             }
-            let computer = if rnd(3) == 0 { OTHER_COMPUTER } else { me };
-            let replies = 6 + rnd(30) * weight;
+            let computer = if rnd(4) == 0 { OTHER_COMPUTER } else { me };
+            let replies = 6 + rnd(12) * weight;
             for r in 0..replies {
                 let at = t + Duration::minutes((r * 4) as i64);
                 if at >= now {
                     break;
                 }
                 let e = Event {
-                    provider: if *provider == "claude" { "claude" } else { "codex" },
+                    provider: if who.provider == "claude" { "claude" } else { "codex" },
                     at,
                     key: format!("{session}:{r}"),
                     session: session.clone(),
                     cwd: None,
                     project: None,
-                    model: if rnd(5) == 0 && *provider == "claude" { "claude-haiku-5-5".into() } else { model.to_string() },
-                    effort: Some(["medium", "high", "xhigh"][rnd(3) as usize].into()),
+                    model: if rnd(6) == 0 && who.provider == "claude" { "claude-haiku-5-5".into() } else { who.model.to_string() },
+                    effort: Some(["medium", "high", "high", "xhigh"][rnd(4) as usize].into()),
                     tokens: Tokens {
                         input: 200 + rnd(3_000),
                         output: 300 + rnd(4_000),
@@ -63,10 +91,11 @@ pub fn sample(me: &str, now: DateTime<Utc>) -> StatsFile {
                         reasoning: rnd(1_500),
                     },
                 };
-                let p = Project { id: format!("example.com/sample/{name}"), label: name.to_string() };
+                let owner = if ai == 1 { "me" } else { "acme" };
+                let p = Project { id: format!("example.com/{owner}/{name}"), label: name.to_string() };
                 f.stats.add(&e, &account, computer, &p);
             }
-            t += Duration::hours(4 + rnd(14) as i64);
+            t += Duration::minutes(30 + (replies * 4) as i64 + rnd(150) as i64);
         }
     }
     sample_readings(&mut f, now);

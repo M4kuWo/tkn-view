@@ -10,6 +10,10 @@
 #
 # Needs one repo secret (Settings > Secrets and variables > Actions):
 #   TAURI_SIGNING_PRIVATE_KEY  the updater's private signing key
+# Optional:
+#   TKN_FEEDBACK_URL           where the app's "Report a bug" form sends
+#                              reports (https://...). Without it, the form
+#                              offers a GitHub issue instead.
 name: Release
 
 on:
@@ -102,6 +106,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TKN_FEEDBACK_URL: ${{ secrets.TKN_FEEDBACK_URL }}
         with:
           # The CLI is a dependency, not an npm script called "tauri".
           tauriScript: npx tauri

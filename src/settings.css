@@ -243,3 +243,23 @@ input.code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; le
 .pairing .waiting-line { margin-top: 4px; }
 .unfinished { border: 1px solid var(--amber, #f59e0b); border-radius: 10px; padding: 8px 10px; margin-bottom: 10px; }
 .unfinished p { margin: 0 0 8px; font-size: 12.5px; }
+
+/* Report a bug / suggest a feature (feedback.html) */
+.feedback textarea {
+  display: block; width: 100%; box-sizing: border-box; margin-top: 10px; resize: none;
+  font: inherit; font-size: 13px; line-height: 1.45; color: var(--text);
+  background: #0d0f13; border: 1px solid #353a45; border-radius: 9px; padding: 8px 10px; outline: none;
+}
+.feedback textarea:focus { border-color: #5d6472; }
+.feedback textarea::placeholder { color: var(--muted); }
+.feedback .count:empty { display: none; }
+.feedback input.wide { box-sizing: border-box; }
+.feedback .details {
+  margin: 6px 0 0; padding: 8px 10px; border-radius: 9px; background: #0d0f13;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 11px; line-height: 1.5;
+  color: var(--muted); white-space: pre-wrap;
+}
+.feedback .details.off { opacity: 0.35; text-decoration: line-through; }
+.feedback .send-row { display: flex; align-items: center; gap: 12px; }
+.feedback .send-row .sent { margin: 0; color: var(--green); font-weight: 600; }
+.feedback .send-row[hidden], .feedback #no-inbox[hidden] { display: none; }

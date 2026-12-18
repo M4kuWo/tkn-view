@@ -17,6 +17,7 @@ const ICONS = {
   lockShut: `<svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8.5 11V7.5a3.5 3.5 0 0 1 7 0V11"/></svg>`,
   gear: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>`,
   pause: `<svg viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg>`,
+  bubble: `<svg viewBox="0 0 24 24"><path d="M20 15a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2z"/><path d="M12 8v3.5M12 14.2v.1"/></svg>`,
   play: `<svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>`,
   hand: `<svg viewBox="0 0 24 24"><path d="M7.5 12.5V7a1.5 1.5 0 0 1 3 0v4.5"/><path d="M10.5 11V5.5a1.5 1.5 0 0 1 3 0V11"/><path d="M13.5 11V6.5a1.5 1.5 0 0 1 3 0V12"/><path d="M16.5 10a1.5 1.5 0 0 1 3 0v5a6 6 0 0 1-6 6H12a5 5 0 0 1-3.8-1.8l-3.3-3.9a1.5 1.5 0 0 1 2.2-2l1.4 1.4"/></svg>`,
 };
@@ -212,18 +213,20 @@ async function refreshNow() {
   }
 }
 
-// Sample data for the browser preview (same numbers as the design mockup).
+// Sample data for the browser preview and the README's pictures: one
+// developer's day (the same "Work" account as stats.html's preview).
 function demoSnapshot() {
   const at = (mins) => new Date(Date.now() + mins * 60000).toISOString();
+  const ago = (secs) => new Date(Date.now() - secs * 1000).toISOString();
   const w = (left, mins) => ({ left, resets_at: at(mins) });
   return {
     updated_at: new Date().toISOString(),
     poll_seconds: 60,
     thresholds: { green: 50, red: 20 },
     accounts: [
-      { id: "claude-own", label: "Office", provider: "claude", status: "ok", source: "statusline", data_at: new Date(Date.now() - 40000).toISOString(), session: w(38, 135), weekly: w(16, 4520) },
-      { id: "claude-second", label: "Personal", provider: "claude", status: "ok", source: "relay", device: "Home PC", data_at: new Date(Date.now() - 720000).toISOString(), session: w(82, 250), weekly: w(63, 7290) },
-      { id: "codex", label: "Coder", provider: "codex", status: "ok", source: "codex-app-server", data_at: new Date(Date.now() - 95000).toISOString(), session: w(55, 100), weekly: w(29, 10020), free_resets: { available: 1, expires: [new Date(Date.now() + 13 * 86400e3).toISOString()] } },
+      { id: "claude-own", label: "Work", provider: "claude", status: "ok", source: "statusline", data_at: ago(40), session: w(62, 110), weekly: w(38, 4310) },
+      { id: "claude-second", label: "Personal", provider: "claude", status: "ok", source: "relay", device: "Home PC", data_at: ago(720), session: w(87, 200), weekly: w(71, 7290) },
+      { id: "codex", label: "Codex", provider: "codex", status: "ok", source: "codex-app-server", data_at: ago(95), session: w(44, 100), weekly: w(17, 3260), free_resets: { available: 1, expires: [new Date(Date.now() + 13 * 86400e3).toISOString()] } },
     ],
   };
 }
@@ -273,6 +276,8 @@ async function init() {
   });
   document.getElementById("move").innerHTML = ICONS.hand;
   document.getElementById("settings").innerHTML = ICONS.gear;
+  document.getElementById("feedback").innerHTML = ICONS.bubble;
+  document.getElementById("feedback").addEventListener("click", () => T && T.core.invoke("open_feedback"));
   document.getElementById("settings").addEventListener("click", () => T && T.core.invoke("open_settings"));
   document.getElementById("cards").addEventListener("click", (e) => {
     if (e.target.closest(".first-settings") && T) return T.core.invoke("open_settings");

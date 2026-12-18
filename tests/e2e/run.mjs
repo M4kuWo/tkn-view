@@ -16,6 +16,7 @@
 // %LOCALAPPDATA%\tknview-test\edgedriver\msedgedriver.exe).
 
 import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
@@ -192,6 +193,21 @@ writeFileSync(
 );
 writeFileSync(codexConfig, 'model = "x"\n');
 
+// A fake feedback inbox on this computer: the report form posts here
+// (TKN_FEEDBACK_URL; a test run never uses the built-in address).
+const inbox = [];
+const inboxServer = createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => (body += c));
+  req.on("end", () => {
+    inbox.push({ method: req.method, url: req.url, body });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, id: inbox.length }));
+  });
+});
+await new Promise((r) => inboxServer.listen(0, "127.0.0.1", r));
+const INBOX = `http://127.0.0.1:${inboxServer.address().port}`;
+
 /** Run the built program the way Claude Code / Codex run a hook. */
 function hook(args, input = "") {
   const r = spawnSync(EXE, ["hook", ...args], { input, encoding: "utf8", env: { ...process.env, TKN_CONFIG_DIR: configDir }, timeout: 15000 });
@@ -213,7 +229,7 @@ before(async () => {
 
   driver = spawn(findTauriDriver(), ["--port", String(PORT), "--native-driver", findEdgeDriver()], {
     // TKN_TEST_UPDATE: a pretend newer version (nothing is downloaded).
-    env: { ...process.env, TKN_DEMO: "1", TKN_CONFIG_DIR: configDir, TKN_TEST_UPDATE: "9.0.0" },
+    env: { ...process.env, TKN_DEMO: "1", TKN_CONFIG_DIR: configDir, TKN_TEST_UPDATE: "9.0.0", TKN_FEEDBACK_URL: INBOX },
     stdio: ["ignore", "ignore", "inherit"],
   });
   base = `http://127.0.0.1:${PORT}`;
@@ -238,6 +254,7 @@ after(async () => {
   driverB?.kill();
   for (const c of copies) c.kill();
   stopRelay();
+  inboxServer.close();
   await new Promise((r) => setTimeout(r, 1000));
   rmSync(configDir, { recursive: true, force: true });
 });
@@ -261,7 +278,7 @@ async function openSettings() {
 test("new accounts get default names, in reading order", async () => {
   await eventually(async () => assert.deepEqual(await cardLabels(), ["Claude 1", "Claude 2", "GPT"]));
   const left = await run(() => document.querySelector(".card .pct").textContent);
-  assert.equal(left, "38%"); // demo: 62% used
+  assert.equal(left, "62%"); // demo: 38% of the 5-hour window used
 });
 
 test("lock keeps the panel open while another window has focus", async () => {
@@ -289,15 +306,15 @@ test("clicking a card opens its stats, read from the logs in this test's own fol
   await eventually(async () => assert.deepEqual(await run(() => [...document.querySelectorAll(".prow .pname")].map((e) => e.textContent)), ["sample-project"]), 20000);
   assert.equal(await run(() => document.querySelector(".who-title").textContent), "Claude 1");
   // This week: the card's readings were recorded, so the window's used % leads.
-  // The sample card was at 84% from its first reading, with no reply between
+  // The sample card was at 62% from its first reading, with no reply between
   // readings: all of it is Unattributed.
-  await eventually(async () => assert.equal(await run(() => document.querySelector(".summary .num").textContent), "84%"));
-  assert.equal(await run(() => document.querySelector(".plist .unattributed .val").textContent), "≈ 84%");
+  await eventually(async () => assert.equal(await run(() => document.querySelector(".summary .num").textContent), "62%"));
+  assert.equal(await run(() => document.querySelector(".plist .unattributed .val").textContent), "≈ 62%");
   // 30 days in %: the week's share, counted against one weekly limit.
   await click("#more");
   await click('.seg .menu button[data-range="30d"]');
   await eventually(async () => assert.equal(await run(() => document.querySelector(".summary .unit").textContent), "of a weekly limit used"));
-  assert.equal(await run(() => document.querySelector(".summary .num").textContent), "≈ 84%");
+  assert.equal(await run(() => document.querySelector(".summary .num").textContent), "≈ 62%");
   assert.ok(await run(() => document.querySelectorAll(".chart .col path").length > 0), "the chart has a bar");
   // $: the estimated cost.
   await click('.measure [data-measure="cost"]');
@@ -306,6 +323,48 @@ test("clicking a card opens its stats, read from the logs in this test's own fol
   await click(".prow");
   assert.deepEqual(await run(() => [...document.querySelectorAll(".srow .n")].map((e) => e.textContent)), ["Sample session"]);
   assert.ok(existsSync(path.join(configDir, "stats.json")), "stats saved in the test folder");
+  await click("#close");
+  await eventually(async () => assert.equal((await handles()).length, 1));
+  await switchTo(panel);
+});
+
+test("the bubble opens the report form; Send posts the text and only the details shown", async () => {
+  await switchTo(panel);
+  await click("#feedback");
+  const h = await eventually(async () => {
+    const all = await handles();
+    assert.equal(all.length, 2, "report form not open");
+    return all.find((x) => x !== panel);
+  });
+  await switchTo(h);
+  const shown = await eventually(async () => {
+    const d = await run(() => document.getElementById("details").textContent);
+    assert.match(d, /Accounts: 2 Claude, 1 Codex/);
+    assert.match(d, /Sample data: on/); // the app's answer, not a preview
+    return d;
+  });
+  // It shows itself once drawn (needs the window permissions, like Settings).
+  await eventually(async () => assert.equal(await nativeVisible(), true, "the report form never showed"));
+  await click('[data-kind="idea"]');
+  await type("#message", "A light theme, please");
+  await type("#contact", "Alex");
+  await click("#send");
+  await eventually(async () => assert.equal(await run(() => document.getElementById("sent").textContent), "Sent. Thank you!"));
+  assert.equal(inbox.length, 1);
+  assert.equal(inbox[0].method, "POST");
+  assert.equal(inbox[0].url, "/v1/report");
+  const sent = JSON.parse(inbox[0].body);
+  assert.equal(sent.kind, "idea");
+  assert.equal(sent.message, "A light theme, please");
+  assert.equal(sent.contact, "Alex");
+  assert.equal(sent.details, shown, "the details sent are the ones shown");
+  for (const word of ["demo-one@example.com", "demo-two@example.com", "Claude 1", "GPT", configDir]) {
+    assert.ok(!inbox[0].body.includes(word), `the report holds ${word}`);
+  }
+  // The request log names the call, never its text.
+  const log = readFileSync(path.join(configDir, "logs", "requests.jsonl"), "utf8");
+  assert.match(log, /"kind":"feedback"/);
+  assert.ok(!log.includes("light theme"), "the report's text is in the log");
   await click("#close");
   await eventually(async () => assert.equal((await handles()).length, 1));
   await switchTo(panel);

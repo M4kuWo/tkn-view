@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Report a bug or suggest a feature</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="settings.css" />
+</head>
+<body>
+  <main class="panel settings feedback" id="panel">
+    <header class="titlebar" data-tauri-drag-region>
+      <span class="title" id="title" data-tauri-drag-region></span>
+      <button id="close" class="icon" title="Close (Esc)"></button>
+    </header>
+    <p id="error" class="error banner" hidden></p>
+
+    <section class="group" id="form">
+      <div class="seg" id="kind">
+        <button class="seg-b on" data-kind="bug">Something's wrong</button>
+        <button class="seg-b" data-kind="idea">An idea</button>
+      </div>
+      <textarea id="message" rows="7" placeholder=""></textarea>
+      <p class="hint count" id="count"></p>
+      <label class="field-label" for="contact">Your name or e-mail, if you'd like an answer (optional)</label>
+      <input id="contact" class="wide" maxlength="200" autocomplete="off" spellcheck="false" />
+    </section>
+
+    <section class="group">
+      <label class="check"><input type="checkbox" id="include" checked /><span class="box"></span>Add these technical details</label>
+      <pre id="details" class="details"></pre>
+      <p class="hint">That's everything that is sent: no account names, e-mails, usage numbers or settings.</p>
+    </section>
+
+    <section class="group send-row" id="send-row">
+      <button class="btn primary" id="send">Send</button>
+      <span class="hint sent" id="sent" hidden></span>
+    </section>
+
+    <section class="group" id="no-inbox" hidden>
+      <p class="hint">This copy of TKN View can't send reports itself. Open a GitHub issue instead (needs a GitHub account): your text is copied, so you can paste it there.</p>
+      <div><button class="btn primary" id="github">Copy and open GitHub</button></div>
+    </section>
+  </main>
+  <script src="logos.js"></script>
+  <script src="feedback.js"></script>
+</body>
+</html>

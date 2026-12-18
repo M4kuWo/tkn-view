@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permissions for the usage panel, the settings, stats and relay guide windows",
-  "windows": ["panel", "settings", "guide", "stats"],
+  "description": "Permissions for the usage panel, the settings, stats, relay guide and report form windows",
+  "windows": ["panel", "settings", "guide", "stats", "feedback"],
   "permissions": [
     "core:default",
     "core:window:allow-set-size",

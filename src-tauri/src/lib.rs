@@ -3,6 +3,7 @@
 
 mod config;
 mod control;
+mod feedback;
 mod flavor;
 mod guide;
 mod hooks;
@@ -15,7 +16,7 @@ mod stats_app;
 mod update;
 
 use config::Config;
-use model::{Snapshot, Status, Thresholds};
+use model::{Snapshot, Thresholds};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -1051,6 +1052,61 @@ fn show_window(app: &AppHandle, label: &str, page: &str, title: &str) {
     }
 }
 
+/// "Report a bug / suggest a feature" (panel footer, tray menu).
+#[tauri::command]
+async fn open_feedback(app: AppHandle) {
+    show_window(&app, "feedback", "feedback.html", "Report a bug or suggest a feature");
+}
+
+fn from_feedback(window: &tauri::Window) -> Result<(), String> {
+    if window.label() == "feedback" { Ok(()) } else { Err("Only the feedback form can do this".into()) }
+}
+
+#[derive(serde::Serialize)]
+struct FeedbackInfo {
+    /// This build or test run can send reports itself.
+    available: bool,
+    /// The technical details, exactly as they would be sent.
+    details: String,
+    max_message: usize,
+}
+
+#[tauri::command]
+fn feedback_info(state: tauri::State<AppState>) -> FeedbackInfo {
+    let cfg = state.config.lock().unwrap().clone();
+    let snap = state.snapshot.lock().unwrap().clone();
+    FeedbackInfo {
+        available: feedback::endpoint(test_config_dir().is_some()).is_some(),
+        details: feedback::details(&cfg, &snap),
+        max_message: feedback::MAX_MESSAGE,
+    }
+}
+
+/// Send the report; the details are made here again, never taken from the
+/// page, so only what `feedback_info` showed can go out.
+#[tauri::command]
+async fn send_feedback(state: tauri::State<'_, AppState>, window: tauri::Window, kind: String, message: String, contact: String, include_details: bool) -> Result<u64, String> {
+    from_feedback(&window)?;
+    let url = feedback::endpoint(test_config_dir().is_some()).ok_or("This copy of the app can't send reports; use GitHub instead")?;
+    let details = include_details.then(|| {
+        let cfg = state.config.lock().unwrap().clone();
+        let snap = state.snapshot.lock().unwrap().clone();
+        feedback::details(&cfg, &snap)
+    });
+    let body = feedback::body(&kind, &message, &contact, details.as_deref())?;
+    feedback::send(&state.http, &url, &body).await
+}
+
+/// The public repo's new-issue page (builds without an inbox, or by choice).
+#[tauri::command]
+async fn open_issues(window: tauri::Window) -> Result<(), String> {
+    from_feedback(&window)?;
+    if test_config_dir().is_some() {
+        return Ok(()); // test runs never open a browser
+    }
+    guide::open_with_system(feedback::ISSUES_URL)
+}
+
 /// The relay setup guide (from Settings → Sync).
 #[tauri::command]
 async fn open_sync_guide(app: AppHandle, window: tauri::Window) -> Result<(), String> {
@@ -1506,6 +1562,10 @@ pub fn run() {
             add_config_dir,
             remove_config_dir,
             open_settings,
+            open_feedback,
+            feedback_info,
+            send_feedback,
+            open_issues,
             app_info,
             set_paused_cmd,
             get_update,
@@ -1583,9 +1643,10 @@ pub fn run() {
             let settings_item = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
             let config_item = MenuItem::with_id(app, "config", "Open settings file", true, None::<&str>)?;
             let log_item = MenuItem::with_id(app, "log", "Open request log", true, None::<&str>)?;
+            let feedback_item = MenuItem::with_id(app, "feedback", "Report a bug or suggest a feature…", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
-            let menu = Menu::with_items(app, &[&open, &refresh_item, &pause_item, &settings_item, &config_item, &log_item, &sep, &quit_item])?;
+            let menu = Menu::with_items(app, &[&open, &refresh_item, &pause_item, &settings_item, &config_item, &log_item, &feedback_item, &sep, &quit_item])?;
 
             #[cfg(target_os = "macos")]
             seed_tray_position();
@@ -1607,6 +1668,7 @@ pub fn run() {
                         tauri::async_runtime::spawn(async move { refresh(&app).await });
                     }
                     "settings" => show_settings(app),
+                    "feedback" => show_window(app, "feedback", "feedback.html", "Report a bug or suggest a feature"),
                     "pause" => {
                         let app = app.clone();
                         tauri::async_runtime::spawn(async move {

@@ -96,6 +96,13 @@
     },
     open_guide_link: () => null,
     guide_info: () => clone(fake.guideInfo || { exe: "C:\\Users\\me\\AppData\\Local\\TKN View\\tknview.exe", folder: "C:\\Users\\me\\Downloads\\TKN View sync server", windows: true }),
+    open_feedback: () => null,
+    open_issues: () => null,
+    feedback_info: () => clone(fake.feedbackInfo || { available: true, max_message: 5000, details: "App: TKN View 0.1.4\nSystem: Windows x86_64\nAccounts: 1 Claude, 1 Codex (0 from other computers)" }),
+    send_feedback: () => {
+      if (fake.sendError) throw fake.sendError;
+      return 7;
+    },
     choose_folder: () => fake.chosenFolder ?? null,
     sync_pair: () => ({ code: "7Q4M-K2XP-9RWD", expires_in: 600 }),
     sync_unpair: () => null,

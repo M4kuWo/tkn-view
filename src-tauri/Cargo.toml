@@ -1,12 +1,19 @@
 [package]
 name = "tknview"
-version = "0.1.3"
+version = "0.1.4"
 description = "Menu bar / tray monitor for AI subscription usage limits"
 edition = "2021"
 
 [lib]
 name = "tknview_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop only: the template's "staticlib" and "cdylib" are for iOS and
+# Android, and cost over a GB of disk per build.
+crate-type = ["rlib"]
+
+# Libraries are built without debug info (our own code keeps it): a much
+# smaller build folder and faster linking; backtraces still name our code.
+[profile.dev.package."*"]
+debug = false
 
 [features]
 # TKN View Dev: the separate test app (src/flavor.rs). Build with

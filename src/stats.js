@@ -619,76 +619,103 @@ function init() {
 
 function previewCall(cmd, args) {
   if (cmd !== "get_stats") return null;
+  // One developer's "Work" Claude account (Max plan), the same account as
+  // the panel's preview: 62% of the week used, 38% of the 5-hour window.
   const now = Date.now();
   const iso = (mins) => new Date(now - mins * 60000).toISOString();
-  const windowed = args.range === "session" || args.range === "week";
-  const shareScale = windowed ? 1 : { today: 0.3, "30d": 3.4, "90d": 9, "365d": 30, all: 34, custom: 2 }[args.range] || 1;
-  const tot = (cost, tokens, replies, part, share) => ({ replies, cost, unpriced: 0, part, share: share * shareScale, total_tokens: tokens, tokens: { input: tokens * 0.02, output: tokens * 0.03, cache_write_5m: tokens * 0.05, cache_read: tokens * 0.9 } });
-  const scale = { session: 0.15, week: 1, today: 0.3, "30d": 3.4, "90d": 9, "365d": 30, all: 34, custom: 2 }[args.range] || 1;
-  const t = (c, tk, r, p, sh) => tot(c * scale, Math.round(tk * scale), Math.max(1, Math.round(r * scale)), p, sh);
-  const ids = ["example.com/sample/sample-app", "example.com/sample/website", "example.com/sample/notes"];
-  const days = { session: 0, week: 4, today: 0, "30d": 30, "90d": 90, "365d": 52, all: 60, custom: 10 }[args.range];
-  const unit = { session: "quarter", today: "hour", "365d": "week" }[args.range] || "day";
+  const range = args.range || "week";
+  const measure = args.measure || "percent";
+  const windowed = range === "session" || range === "week";
+  // Shares are given in the range's own limit: % of the 5-hour window for
+  // "session", % of the week otherwise (scaled for longer ranges).
+  // About $7.80 of list price, 10M tokens and 34 replies per % of the week;
+  // a % of the 5-hour window is about a sixth of that.
+  const scale = { session: 1 / 6, week: 1, today: 0.36, "30d": 4.1, "90d": 11.5, "365d": 31, all: 38, custom: 2.2 }[range] || 1;
+  const shareOf = (share) => (range === "session" ? share : share * scale);
+  const tot = (share, part) => {
+    const tokens = Math.round(share * scale * 10.2e6);
+    return { replies: Math.max(1, Math.round(share * scale * 34)), cost: share * scale * 7.8, unpriced: 0, part, share: shareOf(share), total_tokens: tokens, tokens: { input: tokens * 0.015, output: tokens * 0.02, cache_write_5m: tokens * 0.06, cache_read: tokens * 0.905 } };
+  };
+  const projects = [
+    { id: "example.com/acme/invoice-api", label: "invoice-api", share: 27, sessions: [
+      ["Fix the flaky checkout test", 95, 20, 9],
+      ["Add CSV export to reports", 1650, 1490, 11],
+      ["Review the payments PR", 2900, 2860, 4],
+      [null, 4300, 4280, 3],
+    ] },
+    { id: "example.com/acme/customer-portal", label: "customer-portal", share: 14, sessions: [
+      ["Dark mode for the dashboard", 240, 130, 8],
+      ["Speed up the search page", 3050, 2950, 6],
+    ] },
+    { id: "example.com/me/home-automation", label: "home-automation", share: 8, sessions: [
+      ["Porch lights at sunset", 5200, 5130, 5],
+      ["Read the boiler's temperature", 1100, 1060, 3],
+    ] },
+    { id: "example.com/me/dotfiles", label: "dotfiles", share: 4, sessions: [
+      ["Tidy the shell prompt", 4400, 4385, 4],
+    ] },
+  ];
+  // The 5-hour window holds only this morning's two sessions.
+  const active = range === "session" ? projects.slice(0, 2).map((p) => ({ ...p, share: p === projects[0] ? 20 : 14, sessions: p.sessions.slice(0, 1) })) : projects;
+  const projShare = active.reduce((a, p) => a + p.share, 0);
+  const days = { session: 0, week: 4, today: 0, "30d": 30, "90d": 90, "365d": 52, all: 60, custom: 10 }[range];
+  const unit = { session: "quarter", today: "hour", "365d": "week" }[range] || "day";
   const count = unit === "quarter" ? 13 : unit === "hour" ? 14 : days;
   const step = { quarter: 15, hour: 60, day: 1440, week: 10080 }[unit];
-  const buckets = Array.from({ length: count }, (_, i) => {
-    const quiet = (i * 7) % 5 === 0;
-    // In the measure asked for: about $1 is 1.3M tokens or 0.13% of a week here.
-    const per = { cost: 1, tokens: 1.3e6, percent: 0.13 }[args.measure || "percent"];
-    const parts = (quiet ? [0, 0, 0] : [((i * 13) % 7) * 1.1, ((i * 5) % 4) * 0.8, (i * 3) % 5 === 1 ? 1.2 : 0]).map((x) => (x * scale * 6 * per) / count);
-    return { start: iso((count - i) * step), parts, total: parts.reduce((a, b) => a + b, 0) };
+  const inMeasure = (share) => (measure === "cost" ? share * scale * 7.8 : measure === "tokens" ? share * scale * 10.2e6 : shareOf(share));
+  // Busy and quiet stretches, by the bucket's own time: nights, lunch and
+  // weekends are quiet; the same pattern every time.
+  const weight = (i, k, start) => {
+    const d = new Date(start);
+    const quiet = unit === "day" ? d.getDay() === 0 || d.getDay() === 6 : unit === "hour" ? d.getHours() < 8 || d.getHours() === 12 || d.getHours() > 19 : false;
+    const w = [3 + ((i * 7) % 5), 1 + ((i * 3) % 4), (i * 5) % 6 === 2 ? 4 : 0.5, i % 4 === 1 ? 2 : 0][k];
+    return quiet ? w * 0.08 : w;
+  };
+  const starts = Array.from({ length: count }, (_, i) => iso((count - i) * step));
+  const sums = active.map((_, k) => starts.map((st, i) => weight(i, k, st)).reduce((a, b) => a + b, 0));
+  const buckets = starts.map((start, i) => {
+    const parts = active.map((p, k) => (inMeasure(p.share) * weight(i, k, start)) / sums[k]);
+    return { start, parts, total: parts.reduce((a, b) => a + b, 0) };
   });
+  const tail = (list) => list.map(([name, share]) => ({ name, total: tot(share, share / projShare) }));
   return {
-    account: { id: "a", label: "Personal", provider: "claude" },
+    account: { id: "a", label: "Work", provider: "claude" },
     scanned_at: new Date(now).toISOString(),
     problem: null,
     sample: true,
     view: {
-      from: iso(args.range === "session" ? 190 : days * 1440 || 600),
+      from: iso(range === "session" ? 190 : days * 1440 || 600),
       to: iso(0),
       approximate: false,
       prev: windowed && (args.back || 0) < 3,
       next: windowed && (args.back || 0) > 0,
-      measure: args.measure || "percent",
+      measure,
       can_percent: true,
       can_cost: true,
       unmatched: 3,
       limit: {
-        window: args.range === "session" ? "session" : "weekly",
-        used: (args.range === "session" ? 38 : 62) * shareScale,
-        unattributed: (args.range === "session" ? 4 : 9) * shareScale,
-        estimated: args.range === "session" ? 0 : 3 * shareScale,
+        window: range === "session" ? "session" : "weekly",
+        used: range === "session" ? 38 : 62 * scale,
+        unattributed: range === "session" ? 4 : 9 * scale,
+        estimated: range === "session" ? 0 : 3 * scale,
         since: iso(60 * 1440),
       },
       plan: "max",
       plans: days >= 10 ? [{ at: iso(Math.round(days * 0.4) * 1440), plan: "max", before: "pro" }] : [],
-      total: t(48.2, 61_400_000, 412, 1, args.range === "session" ? 34 : 53),
-      projects: [
-        { id: ids[0], label: "sample-app", total: t(29.9, 38_000_000, 251, 0.55, 30), sessions: [
-          { id: "s1", title: "Fix the login form", start: iso(200), end: iso(140), total: t(6.1, 7_800_000, 52, 0.13, 7) },
-          { id: "s2", title: "Add dark mode", start: iso(1500), end: iso(1380), total: t(12.4, 15_200_000, 98, 0.26, 13) },
-          { id: "s3", title: null, start: iso(2900), end: iso(2860), total: t(2.2, 2_900_000, 20, 0.05, 2) },
-        ] },
-        { id: ids[1], label: "website", total: t(12.1, 15_000_000, 103, 0.26, 16), sessions: [
-          { id: "s4", title: "Tidy the settings page", start: iso(400), end: iso(330), total: t(12.1, 15_000_000, 103, 0.26, 16) },
-        ] },
-        { id: ids[2], label: "notes", total: t(6.2, 8_400_000, 58, 0.11, 7), sessions: [
-          { id: "s5", title: "Write the release notes", start: iso(3100), end: iso(3020), total: t(6.2, 8_400_000, 58, 0.11, 7) },
-        ] },
-      ],
-      models: [
-        { name: "claude-opus-5-5", total: t(44.0, 55_000_000, 360, 0.85, 45) },
-        { name: "claude-haiku-5-5", total: t(4.2, 6_400_000, 52, 0.15, 8) },
-      ],
-      efforts: [
-        { name: "high", total: t(30.1, 39_000_000, 260, 0.62, 33) },
-        { name: "medium", total: t(18.1, 22_400_000, 152, 0.38, 20) },
-      ],
+      total: tot(projShare, 1),
+      projects: active.map((p, k) => ({
+        id: p.id,
+        label: p.label,
+        total: tot(p.share, p.share / projShare),
+        sessions: p.sessions.map(([title, start, end, share], j) => ({ id: `s${k}${j}`, title, start: iso(start), end: iso(end), total: tot(share * (p.share / p.sessions.reduce((a, x) => a + x[3], 0)), share / projShare) })),
+      })),
+      models: tail([["claude-opus-5-5", projShare * 0.78], ["claude-sonnet-5-5", projShare * 0.17], ["claude-haiku-5-5", projShare * 0.05]]),
+      efforts: tail([["high", projShare * 0.55], ["xhigh", projShare * 0.25], ["medium", projShare * 0.2]]),
       computers: [
-        { name: "This computer", me: true, total: t(31.0, 40_000_000, 270, 0.64, 34) },
-        { name: "Work MacBook", total: t(17.2, 21_400_000, 142, 0.36, 19) },
+        { name: "This computer", me: true, total: tot(projShare * 0.8, 0.8) },
+        { name: "Home PC", total: tot(projShare * 0.2, 0.2) },
       ],
-      chart: { unit, keys: ids, buckets },
+      chart: { unit, keys: active.map((p) => p.id), buckets },
     },
   };
 }
