@@ -179,7 +179,15 @@ function connectionRow(c) {
 
 function sub(a) {
   const where = a.remote ? `From ${view.seen_on[a.id] || "another computer"}` : a.email || "This computer";
-  return `${a.provider === "codex" ? "Codex" : "Claude"} · ${where}`;
+  const kind = a.provider === "codex" ? "Codex" : a.provider === "claude-api" ? "Claude API" : "Claude";
+  return `${kind} · ${where}`;
+}
+
+/** Pay-per-use accounts: an optional monthly limit in dollars (empty = none). */
+function limitHtml(a) {
+  if (a.provider !== "claude-api") return "";
+  const v = (view.spend_limits || {})[a.id];
+  return `<label class="limit" title="Optional: with a limit, the card's month bar empties like a plan's; without one, it shows money spent">Monthly limit $<input class="limit-input" inputmode="decimal" placeholder="none" value="${v ? esc(String(v)) : ""}" spellcheck="false" /></label>`;
 }
 
 function accountRow(a, i, n) {
@@ -191,8 +199,10 @@ function accountRow(a, i, n) {
     <div class="who">
       <input class="alias" value="${esc(a.label)}" maxlength="${view.max_label}" spellcheck="false" title="Alias shown on the card (empty = default name)" />
       <div class="sub" title="${esc(sub(a))}">${esc(sub(a))}</div>
+      ${limitHtml(a)}
     </div>
-    <label class="check small" title="${shareTitle}"><input type="checkbox" class="share" ${a.share && !a.remote ? "checked" : ""} ${a.remote ? "disabled" : ""} /><span class="box"></span>Share</label>
+    ${a.provider === "claude-api" ? `<span class="no-share" title="Money spent stays on this computer (not synced yet)"></span>`
+      : `<label class="check small" title="${shareTitle}"><input type="checkbox" class="share" ${a.share && !a.remote ? "checked" : ""} ${a.remote ? "disabled" : ""} /><span class="box"></span>Share</label>`}
     <span class="order">
       <button class="icon up" title="Move up" ${i === 0 ? "disabled" : ""}>${ICON.up}</button>
       <button class="icon down" title="Move down" ${i === n - 1 ? "disabled" : ""}>${ICON.down}</button>
@@ -211,7 +221,7 @@ function removedRow(a) {
 
 function render() {
   // Don't redraw under the user's cursor while an alias is being typed.
-  if (document.activeElement && document.activeElement.classList.contains("alias")) {
+  if (document.activeElement && (document.activeElement.classList.contains("alias") || document.activeElement.classList.contains("limit-input"))) {
     pendingRender = true;
     return;
   }
@@ -456,9 +466,20 @@ function init() {
     if (!row) return;
     if (e.target.classList.contains("alias")) act("update_account", { id: row.dataset.id, label: e.target.value });
     if (e.target.classList.contains("share")) act("update_account", { id: row.dataset.id, share: e.target.checked });
+    if (e.target.classList.contains("limit-input")) {
+      const text = e.target.value.trim().replace(/^\$/, "").replace(",", ".");
+      const limit = text === "" ? null : Number(text);
+      if (limit !== null && !(limit >= 0)) {
+        const banner = document.getElementById("error");
+        banner.textContent = "Enter the monthly limit in dollars, like 50, or leave it empty";
+        banner.hidden = false;
+        return;
+      }
+      act("set_spend_limit", { account: row.dataset.id, limit: limit || null });
+    }
   });
   accounts.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && e.target.classList.contains("alias")) e.target.blur();
+    if (e.key === "Enter" && (e.target.classList.contains("alias") || e.target.classList.contains("limit-input"))) e.target.blur();
     if (e.key === "Escape" && e.target.classList.contains("alias")) {
       e.stopPropagation(); // undo the edit instead of closing the window
       e.target.value = view.accounts.find((a) => a.id === e.target.closest(".acct").dataset.id)?.label ?? "";
@@ -466,7 +487,7 @@ function init() {
     }
   });
   accounts.addEventListener("focusout", (e) => {
-    if (e.target.classList.contains("alias") && pendingRender) setTimeout(render, 0);
+    if ((e.target.classList.contains("alias") || e.target.classList.contains("limit-input")) && pendingRender) setTimeout(render, 0);
   });
 
   document.getElementById("connections").addEventListener("click", async (e) => {
@@ -644,7 +665,9 @@ const sample = {
     { id: "b", label: "Personal", provider: "claude", email: null, share: true, remote: true, hidden: false },
     { id: "c", label: "Coder", provider: "codex", email: "you@example.com", share: true, remote: false, hidden: false },
     { id: "d", label: "Claude 3", provider: "claude", email: "old@example.com", share: true, remote: false, hidden: true },
+    { id: "e", label: "Claude API", provider: "claude-api", email: "C:\\Users\\you\\.claude-api", share: true, remote: false, hidden: false },
   ],
+  spend_limits: {},
   seen_on: { b: "Home PC" },
   device_name: "Work MacBook",
   max_device_name: 32,
@@ -702,6 +725,10 @@ function previewCall(cmd, args) {
   if (cmd === "set_device_name") sample.device_name = args.name.trim();
   if (cmd === "set_model_titles") sample.model_titles = args.on;
   if (cmd === "set_menu_bar_account") sample.menu_bar_account = args.account;
+  if (cmd === "set_spend_limit") {
+    if (args.limit) sample.spend_limits[args.account] = args.limit;
+    else delete sample.spend_limits[args.account];
+  }
   if (cmd === "set_sync") Object.assign(sample, { sync_names: args.names, sync_order: args.order, sync_titles: args.titles });
   if (cmd === "sync_setup" || cmd === "sync_join") {
     if (cmd === "sync_join" && !/^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/i.test(args.code)) throw "That pairing code doesn't look right: it's 12 letters and digits, like 7Q4M-K2XP-9RWD";

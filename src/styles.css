@@ -7,6 +7,7 @@
   --green: #5cf096;
   --amber: #ffbf3c;
   --red: #ff4d55;
+  --extra: #a98bff; /* Claude's extra usage: apart from the green / amber / red of the limits */
   --claude: #f26b3a;
   --font: ui-rounded, "SF Pro Rounded", -apple-system, "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
 }
@@ -128,6 +129,14 @@ body.preview { background: #2a2d33; min-height: 100vh; display: grid; place-item
 .amber { background: var(--amber); }
 .red   { background: var(--red); }
 
+/* Claude's extra usage (main.js extraRow): a thin line on the empty part
+   while it's available; the fill of a used-up window while it's in use,
+   striped when there's no cap to measure it against. */
+.bar.extra-on { background: linear-gradient(var(--extra), var(--extra)) center / 100% 2px no-repeat, var(--track); }
+.bar > i.extra { background: var(--extra); }
+.bar > i.extra.striped { background: repeating-linear-gradient(135deg, var(--extra) 0 6px, #7d68c4 6px 12px); }
+.foot .note.extra { color: var(--extra); }
+
 /* Bottom line: source + age on the left, status on the right; one line,
    cut with "…" (full text on hover). */
 .foot {
@@ -211,3 +220,10 @@ body.preview { background: #2a2d33; min-height: 100vh; display: grid; place-item
 .free-resets .fr-tip strong { color: var(--text); font-weight: 700; }
 .free-resets:hover .fr-tip, .free-resets:focus .fr-tip { display: flex; }
 .free-resets svg { width: 10px; height: 10px; margin: 0; fill: none; stroke: currentColor; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Pay-per-use cards (main.js spendRows): money in place of percentages. */
+.pct.money { font-size: 19px; }
+.bar.cols { display: flex; align-items: flex-end; gap: 2px; height: 18px; background: none; border-radius: 0; overflow: visible; }
+.bar.cols > i { flex: 1; min-width: 0; border-radius: 2px 2px 0 0; background: #5d6472; transition: height 0.6s ease; }
+.bar.cols > i.today { background: var(--green); }
+.bar.grow > i { background: #8b93a3; }

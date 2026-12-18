@@ -158,6 +158,24 @@ pub struct Limit {
     /// When readings of this limit start: earlier parts of the range have
     /// no share.
     pub since: DateTime<Utc>,
+    /// When this account's limit history begins: its first reading of this
+    /// limit (inside a window too, unlike `since`). Use before it can only be
+    /// Unattributed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_from: Option<DateTime<Utc>>,
+}
+
+/// The first reading of one account's limit; once old readings are pruned,
+/// the start of the oldest window kept (the history began by then).
+fn history_from(history: &History, provider: &str, account: &str, kind: Window) -> Option<DateTime<Utc>> {
+    let first = history.series(provider, account, kind).map(|o| o.at).min();
+    let oldest = history.windows_of(provider, account, kind).min_by_key(|w| w.start);
+    match (first, oldest) {
+        (Some(at), Some(w)) if at >= w.resets_at => Some(w.start),
+        (Some(at), _) => Some(at),
+        (None, Some(w)) => Some(w.start),
+        (None, None) => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -416,13 +434,14 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
 
     // The limit: a window's own summary, else what the range's slices used.
     let since = history.windows_of(q.provider, q.account, kind).map(|s| s.start).min();
+    let began = history_from(history, q.provider, q.account, kind);
     let limit = match (&b.window, since) {
-        (Some((w, Some(s))), _) => Some(Limit { window: *w, used: s.used, unattributed: s.unattributed, estimated: s.estimated, since: s.start }),
+        (Some((w, Some(s))), _) => Some(Limit { window: *w, used: s.used, unattributed: s.unattributed, estimated: s.estimated, since: s.start, history_from: began }),
         (Some(_), _) | (None, None) => None,
         (None, Some(since)) if since >= b.to || q.range == Range::Session => None,
         (None, Some(since)) => {
             let shared: f64 = items.iter().map(|(_, v)| share_of(v)).sum();
-            Some(Limit { window: kind, used: shared + unattributed, unattributed, estimated: 0.0, since })
+            Some(Limit { window: kind, used: shared + unattributed, unattributed, estimated: 0.0, since, history_from: began })
         }
     };
     let can_percent = limit.is_some();
@@ -731,8 +750,20 @@ mod tests {
         let before = build(&s, &h, &q);
         assert_eq!((before.from, before.to, before.prev, before.next), (t("2026-12-03T00:00:00Z"), t("2026-12-10T00:00:00Z"), false, true));
         assert_eq!(before.limit.as_ref().unwrap().used, 70.0);
+        // The history begins with the first reading, inside the week before.
+        assert_eq!(before.limit.as_ref().unwrap().history_from, Some(t("2026-12-09T22:10:00Z")));
+        assert_eq!(l.history_from, Some(t("2026-12-09T22:10:00Z")));
         q.back = 5; // further back than there is: the oldest
         assert_eq!(build(&s, &h, &q).from, t("2026-12-03T00:00:00Z"));
+    }
+
+    #[test]
+    fn once_old_readings_are_pruned_the_history_begins_with_the_oldest_window_kept() {
+        let (_, mut h) = weeks();
+        // Only this week's readings are left; the week before keeps its summary.
+        h.observations.retain(|o| o.at >= t("2026-12-10T00:00:00Z"));
+        assert_eq!(history_from(&h, "claude", "acc", Window::Weekly), Some(t("2026-12-03T00:00:00Z")));
+        assert_eq!(history_from(&History::default(), "claude", "acc", Window::Weekly), None);
     }
 
     #[test]

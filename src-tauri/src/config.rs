@@ -16,7 +16,7 @@ pub struct Account {
     pub id: String,
     /// Short label shown on the card, e.g. "Office". Edit freely.
     pub label: String,
-    /// "claude" | "codex"
+    /// "claude" | "codex" | "claude-api" (pay per use, no plan limits)
     pub provider: String,
     /// The account's e-mail, kept on this computer only (never synced).
     #[serde(default)]
@@ -115,6 +115,10 @@ pub struct Config {
     pub order_by: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub order_ids: Vec<String>,
+    /// Pay-per-use accounts: the user's own monthly limit in dollars, by
+    /// account id. None set: the card shows money spent, no bar to empty.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub spend_limits: std::collections::BTreeMap<String, f64>,
     /// Card order = this order.
     pub accounts: Vec<Account>,
 }
@@ -144,6 +148,7 @@ impl Default for Config {
             order_at: 0,
             order_by: String::new(),
             order_ids: vec![],
+            spend_limits: Default::default(),
             accounts: vec![],
         }
     }
@@ -156,6 +161,9 @@ pub const MAX_LABEL: usize = 12;
 /// "GPT 2", ... (the first free one).
 pub fn default_label(provider: &str, taken: &[String]) -> String {
     let free = |l: &String| !taken.iter().any(|t| t.eq_ignore_ascii_case(l));
+    if provider == "claude-api" {
+        return ["Claude API".to_string()].into_iter().chain((2..).map(|n| format!("API {n}"))).find(|l| free(l)).unwrap();
+    }
     if provider == "codex" {
         let first = "GPT".to_string();
         if free(&first) {
@@ -298,6 +306,8 @@ mod tests {
         assert_eq!(default_label("claude", &taken), "Claude 2");
         assert_eq!(default_label("codex", &[]), "GPT");
         assert_eq!(default_label("codex", &taken), "GPT 2");
+        assert_eq!(default_label("claude-api", &[]), "Claude API");
+        assert_eq!(default_label("claude-api", &["claude api".into()]), "API 2");
     }
 
     #[test]

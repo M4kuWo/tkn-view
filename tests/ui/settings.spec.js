@@ -561,3 +561,29 @@ test.describe("menu bar (Windows)", () => {
     await expect(page.locator("#menubar-group")).toBeHidden();
   });
 });
+
+test.describe("pay-per-use accounts", () => {
+  test("only they get a monthly limit; a typed amount is saved, empty takes it away", async ({ page }) => {
+    const s = settings();
+    s.accounts.push({ id: "e", label: "Claude API", provider: "claude-api", email: "C:\\Users\\me\\.claude", share: true, remote: false, hidden: false });
+    s.spend_limits = {};
+    await open(page, "settings.html", { settings: s, connections: connections() });
+    await expect(page.locator("#accounts .acct")).toHaveCount(4);
+    await expect(page.locator("#accounts .limit-input")).toHaveCount(1);
+    const row = page.locator('#accounts .acct[data-id="e"]');
+    await expect(row.locator(".sub")).toHaveText("Claude API · C:\\Users\\me\\.claude");
+    await row.locator(".limit-input").fill("$50");
+    await row.locator(".limit-input").press("Enter");
+    expect((await calls(page, "set_spend_limit")).at(-1).args).toEqual({ account: "e", limit: 50 });
+    await expect(row.locator(".limit-input")).toHaveValue("50");
+    await shot(page, "settings-api-limit");
+    await row.locator(".limit-input").fill("");
+    await row.locator(".limit-input").press("Enter");
+    expect((await calls(page, "set_spend_limit")).at(-1).args).toEqual({ account: "e", limit: null });
+    await expect(row.locator(".limit-input")).toHaveValue("");
+    await row.locator(".limit-input").fill("lots");
+    await row.locator(".limit-input").press("Enter");
+    await expect(page.locator("#error")).toHaveText(/monthly limit in dollars/);
+    expect(await calls(page, "set_spend_limit")).toHaveLength(2);
+  });
+});

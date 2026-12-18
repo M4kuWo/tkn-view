@@ -46,6 +46,57 @@ pub struct AccountUsage {
     /// source says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_resets: Option<FreeResets>,
+    /// Pay-per-use accounts (provider "claude-api"): money spent, in place
+    /// of `session` / `weekly`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend: Option<Spend>,
+    /// Claude's extra usage, only while it's turned on for the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Extra>,
+}
+
+/// Claude's "extra usage": money the plan may spend once a window's limit
+/// is used up. One monthly budget shared by both windows, in money, on its
+/// own clock. Each display decides how to draw it (the panel: on the bar of
+/// a used-up window).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Extra {
+    /// Turned on for the account. Readings say "off" too, so a newer "off"
+    /// replaces an older "on"; the snapshot only carries it when on.
+    pub enabled: bool,
+    pub currency: String,
+    /// Spent this month, in whole units (dollars), if the source says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent: Option<f64>,
+    /// The monthly cap, if one is shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    /// Percent of the cap used, only when there is a cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    /// The cap is reached: no extra usage until it resets.
+    #[serde(default)]
+    pub limit_reached: bool,
+}
+
+impl Extra {
+    /// Only plausible values (another computer's reading included): a short
+    /// currency code, money that is a finite amount >= 0, a percent 0..=100.
+    pub fn sane(self) -> Option<Extra> {
+        let money = |x: Option<f64>| x.filter(|v| v.is_finite() && *v >= 0.0 && *v < 1e9);
+        let currency = self.currency.trim().to_ascii_uppercase();
+        if currency.is_empty() || currency.len() > 8 || !currency.chars().all(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        Some(Extra {
+            enabled: self.enabled,
+            currency,
+            spent: money(self.spent),
+            limit: money(self.limit).filter(|l| *l > 0.0),
+            used_percent: self.used_percent.filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 100.0)),
+            limit_reached: self.limit_reached,
+        })
+    }
 }
 
 /// Free resets of the limits (Codex's "rate limit reset credits"): each one
@@ -56,6 +107,27 @@ pub struct FreeResets {
     /// When the available ones expire, soonest first (those that don't, left out).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expires: Vec<DateTime<Utc>>,
+}
+
+/// Money spent by an account that pays per use (no plan limits): an
+/// estimate at list price from Claude Code's own session costs. Displays
+/// show it instead of the two windows.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Spend {
+    pub currency: String,
+    /// This local day so far.
+    pub today: f64,
+    /// This calendar month so far (local).
+    pub month: f64,
+    /// Last calendar month, if anything was spent then.
+    pub last_month: Option<f64>,
+    /// The last 14 local days, oldest first, today last.
+    pub days: Vec<f64>,
+    /// The user's own monthly limit, if they set one.
+    pub monthly_limit: Option<f64>,
+    /// Local midnight, and the start of next month.
+    pub day_resets_at: DateTime<Utc>,
+    pub month_resets_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize)]

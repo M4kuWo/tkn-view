@@ -229,7 +229,10 @@ before(async () => {
 
   driver = spawn(findTauriDriver(), ["--port", String(PORT), "--native-driver", findEdgeDriver()], {
     // TKN_TEST_UPDATE: a pretend newer version (nothing is downloaded).
-    env: { ...process.env, TKN_DEMO: "1", TKN_CONFIG_DIR: configDir, TKN_TEST_UPDATE: "9.0.0", TKN_FEEDBACK_URL: INBOX },
+    // WEBVIEW2_USER_DATA_FOLDER: the pages' own storage (Stats remembers
+    // its range and measure there) in the test folder, never shared with
+    // the installed app or an earlier run.
+    env: { ...process.env, TKN_DEMO: "1", TKN_CONFIG_DIR: configDir, TKN_TEST_UPDATE: "9.0.0", TKN_FEEDBACK_URL: INBOX, WEBVIEW2_USER_DATA_FOLDER: path.join(configDir, "webview") },
     stdio: ["ignore", "ignore", "inherit"],
   });
   base = `http://127.0.0.1:${PORT}`;
@@ -857,7 +860,7 @@ function startCopy(name, settings) {
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, "config.json"), JSON.stringify({ ...settings, sync_folder: dropboxSync }));
   writeFileSync(path.join(dir, "test-relay-key"), `tknview-relay-v1 folder:${dropboxSync} ${sharedKey}`);
-  const child = spawn(EXE, [], { env: { ...process.env, TKN_DEMO: "1", TKN_CONFIG_DIR: dir }, stdio: "ignore" });
+  const child = spawn(EXE, [], { env: { ...process.env, TKN_DEMO: "1", TKN_CONFIG_DIR: dir, WEBVIEW2_USER_DATA_FOLDER: path.join(dir, "webview") }, stdio: "ignore" });
   copies.push(child);
   return () => JSON.parse(readFileSync(path.join(dir, "config.json"), "utf8"));
 }
@@ -949,7 +952,7 @@ test("two app windows pair through Settings and share their numbers", async () =
   mkdirSync(dirB, { recursive: true });
   writeFileSync(path.join(dirB, "config.json"), JSON.stringify({ device_name: "Paired PC" }));
   driverB = spawn(findTauriDriver(), ["--port", "4446", "--native-port", "4447", "--native-driver", findEdgeDriver()], {
-    env: { ...process.env, TKN_DEMO: "1", TKN_CONFIG_DIR: dirB, TKN_TEST_ACCOUNT: "claude:paired-b@example.com:33", TKN_TEST_PICK_FOLDER: gdrive },
+    env: { ...process.env, TKN_DEMO: "1", TKN_CONFIG_DIR: dirB, TKN_TEST_ACCOUNT: "claude:paired-b@example.com:33", TKN_TEST_PICK_FOLDER: gdrive, WEBVIEW2_USER_DATA_FOLDER: path.join(dirB, "webview") },
     stdio: ["ignore", "ignore", "inherit"],
   });
   const sessionB = await eventually(
@@ -1072,4 +1075,69 @@ test("unlocking closes the panel", async () => {
   assert.equal(await nativeVisible(), true);
   await click("#lock");
   await eventually(async () => assert.equal(await nativeVisible(), false));
+});
+
+test("pay-per-use: the hook adds up an API key's session costs, and a Claude API card shows them", async () => {
+  // An API key has no login in .claude.json (moved aside for this test).
+  const state = path.join(home, ".claude.json");
+  const aside = `${state}.aside`;
+  writeFileSync(aside, readFileSync(state));
+  rmSync(state);
+  try {
+    const input = (cost) => JSON.stringify({ session_id: "e2e-api", model: { display_name: "Sonnet" }, cost: { total_cost_usd: cost } });
+    hook(["statusline"], input(0.5));
+    hook(["statusline"], input(1.25));
+    const dir = path.join(home, ".tknview", "spend");
+    assert.equal(readdirSync(dir).length, 1, "one pay-per-use account");
+    await switchTo(panel);
+    await eventually(async () => assert.ok((await cardLabels()).includes("Claude API")), 20000);
+    const card = await run(() => {
+      const c = [...document.querySelectorAll(".card")].find((e) => e.querySelector(".label").textContent === "Claude API");
+      return { keys: [...c.querySelectorAll(".row .key")].map((e) => e.textContent), pct: [...c.querySelectorAll(".pct")].map((e) => e.textContent) };
+    });
+    assert.deepEqual(card.keys, ["D", "M"]);
+    assert.equal(card.pct[0], "$1.25");
+    const acc = config().accounts.find((a) => a.provider === "claude-api");
+    assert.ok(acc && acc.label === "Claude API", "added with its default name");
+  } finally {
+    writeFileSync(state, readFileSync(aside));
+    rmSync(aside);
+  }
+});
+
+test("extra usage: Claude Code's saved /usage result with extra usage on shows on the used-up window", async () => {
+  const state = path.join(home, ".claude.json");
+  const before = readFileSync(state);
+  const login = JSON.parse(before);
+  const now = Date.now();
+  // Shapes as Claude Code writes them (made-up amounts): the 5-hour limit
+  // used up, extra usage on with no cap and $4.20 spent.
+  writeFileSync(state, JSON.stringify({
+    ...login,
+    cachedUsageUtilization: {
+      accountUuid: login.oauthAccount.accountUuid,
+      fetchedAtMs: now,
+      utilization: {
+        five_hour: { utilization: 100, resets_at: new Date(now + 4 * 3600e3).toISOString() },
+        seven_day: { utilization: 40, resets_at: new Date(now + 4 * 86400e3).toISOString() },
+        extra_usage: { is_enabled: true, monthly_limit: null, used_credits: 420, currency: "USD", decimal_places: 2, spend_limit_reached: false },
+        spend: { enabled: true, used: { amount_minor: 420, currency: "USD", exponent: 2 }, limit: null, cap: null, percent: 0 },
+      },
+    },
+  }));
+  try {
+    const id = config().accounts.find((a) => a.email === login.oauthAccount.emailAddress).id;
+    await switchTo(panel);
+    const look = () => run((id) => {
+      const c = document.querySelector(`.card[data-id="${id}"]`);
+      return c && {
+        extraRow: [...c.querySelectorAll(".row")].findIndex((r) => r.classList.contains("on-extra")),
+        pct: [...c.querySelectorAll(".pct")].map((e) => e.textContent),
+        note: c.querySelector(".note")?.textContent,
+      };
+    }, id);
+    await eventually(async () => assert.deepEqual(await look(), { extraRow: 0, pct: ["$4.20", "60%"], note: "Extra · $4.20 spent" }), 20000);
+  } finally {
+    writeFileSync(state, before);
+  }
 });

@@ -136,6 +136,8 @@ struct SettingsView {
     sync_order: bool,
     sync_titles: bool,
     model_titles: bool,
+    /// Pay-per-use accounts' monthly limits in dollars, by account id.
+    spend_limits: std::collections::BTreeMap<String, f64>,
     menu_bar_account: String,
     relay_on: bool,
     max_label: usize,
@@ -219,6 +221,7 @@ async fn get_settings(state: tauri::State<'_, AppState>) -> Result<SettingsView,
         sync_titles: cfg.share_session_titles,
         model_titles: cfg.model_titles,
         menu_bar_account: cfg.menu_bar_account.clone(),
+        spend_limits: cfg.spend_limits.clone(),
         relay_on: !relay_url.is_empty(),
         max_label: config::MAX_LABEL,
         sync: SyncView {
@@ -870,6 +873,28 @@ async fn set_menu_bar_account(app: AppHandle, account: String) -> Result<(), Str
     .await
 }
 
+/// A pay-per-use account's own monthly limit in dollars; none (or 0) takes
+/// it away, and the card shows money spent without a bar to empty.
+#[tauri::command]
+async fn set_spend_limit(app: AppHandle, window: tauri::Window, account: String, limit: Option<f64>) -> Result<(), String> {
+    from_settings(&window)?;
+    let limit = limit.filter(|l| *l > 0.0);
+    if limit.is_some_and(|l| !l.is_finite() || l > 1_000_000.0) {
+        return Err("Enter an amount in dollars, like 50".into());
+    }
+    edit_config(&app, move |cfg| {
+        if !cfg.accounts.iter().any(|a| a.id == account && a.provider == "claude-api") {
+            return Err("That isn't a pay-per-use account".into());
+        }
+        match limit {
+            Some(l) => cfg.spend_limits.insert(account, (l * 100.0).round() / 100.0),
+            None => cfg.spend_limits.remove(&account),
+        };
+        Ok(())
+    })
+    .await
+}
+
 /// Name untitled sessions with a small model (`stats::namer`).
 #[tauri::command]
 async fn set_model_titles(app: AppHandle, on: bool) -> Result<(), String> {
@@ -1072,27 +1097,29 @@ struct FeedbackInfo {
 }
 
 #[tauri::command]
-fn feedback_info(state: tauri::State<AppState>) -> FeedbackInfo {
+fn feedback_info(state: tauri::State<AppState>, window: tauri::Window) -> Result<FeedbackInfo, String> {
+    from_feedback(&window)?;
     let cfg = state.config.lock().unwrap().clone();
     let snap = state.snapshot.lock().unwrap().clone();
-    FeedbackInfo {
+    let details = feedback::details(&cfg, &snap);
+    feedback::remember_shown(&details);
+    Ok(FeedbackInfo {
         available: feedback::endpoint(test_config_dir().is_some()).is_some(),
-        details: feedback::details(&cfg, &snap),
+        details,
         max_message: feedback::MAX_MESSAGE,
-    }
+    })
 }
 
-/// Send the report; the details are made here again, never taken from the
-/// page, so only what `feedback_info` showed can go out.
+/// Send the report with the details `feedback_info` showed, as shown (kept
+/// here, never taken from the page).
 #[tauri::command]
 async fn send_feedback(state: tauri::State<'_, AppState>, window: tauri::Window, kind: String, message: String, contact: String, include_details: bool) -> Result<u64, String> {
     from_feedback(&window)?;
     let url = feedback::endpoint(test_config_dir().is_some()).ok_or("This copy of the app can't send reports; use GitHub instead")?;
-    let details = include_details.then(|| {
-        let cfg = state.config.lock().unwrap().clone();
-        let snap = state.snapshot.lock().unwrap().clone();
-        feedback::details(&cfg, &snap)
-    });
+    let details = match include_details {
+        true => Some(feedback::shown().ok_or("Close the form and open it again")?),
+        false => None,
+    };
     let body = feedback::body(&kind, &message, &contact, details.as_deref())?;
     feedback::send(&state.http, &url, &body).await
 }
@@ -1216,6 +1243,19 @@ async fn refresh(app: &AppHandle) {
     let paused = control::pause_reason(cfg.paused, cfg.demo);
     if cfg.demo {
         store.put_demo();
+        if test_config_dir().is_some() {
+            // Test runs: pay-per-use spend the test's own hook wrote, in its fake home.
+            for rec in providers::push_files::read_spend_in(&hooks::home().join(".tknview").join("spend")) {
+                store.put_spend(rec, "test");
+            }
+            // And Claude Code's saved /usage result there (extra usage).
+            if let Some(r) = providers::claude_cache::read(&hooks::home().join(".claude.json")) {
+                store.put(r);
+            }
+        } else {
+            store.put_spend(providers::demo::spend(), "demo");
+            store.put(providers::demo::extra_reading());
+        }
         // Test runs sync their sample numbers (only through a local relay
         // or a folder inside their test folder), so two copies of the app
         // can be tested syncing for real.
@@ -1556,6 +1596,7 @@ pub fn run() {
             set_sync,
             set_model_titles,
             set_menu_bar_account,
+            set_spend_limit,
             set_device_name,
             get_connections,
             set_connection,

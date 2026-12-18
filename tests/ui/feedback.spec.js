@@ -52,9 +52,31 @@ test("a build without an inbox offers GitHub instead", async ({ page, context })
   await expect(page.locator("#no-inbox")).toBeVisible();
   await page.fill("#message", "Crash on start");
   await page.click("#github");
-  expect(await calls(page, "open_issues")).toHaveLength(1);
+  await expect.poll(async () => (await calls(page, "open_issues")).length).toBe(1);
   // The clipboard may hand back Windows line ends.
   expect((await page.evaluate(() => navigator.clipboard.readText())).replace(/\s*\r?\n/g, "\n")).toBe("Bug: Crash on start\nApp: x");
+});
+
+test("text edited while sending is kept; unchanged text is cleared", async ({ page }) => {
+  await open(page, "feedback.html", { sendDelay: 400 });
+  await page.fill("#message", "First thought");
+  await page.click("#send");
+  await page.fill("#message", "First thought, and a second one");
+  await expect(page.locator("#sent")).toBeVisible();
+  await expect(page.locator("#message")).toHaveValue("First thought, and a second one");
+  expect((await calls(page, "send_feedback"))[0].args.message).toBe("First thought");
+  await page.click("#send");
+  await expect(page.locator("#message")).toHaveValue("");
+});
+
+test("when the text can't be copied, it says so and still opens GitHub", async ({ page }) => {
+  await open(page, "feedback.html", { feedbackInfo: { available: false, max_message: 5000, details: "App: x" } });
+  await page.evaluate(() => { navigator.clipboard.writeText = () => Promise.reject(new Error("denied")); });
+  await page.fill("#message", "Crash on start");
+  await page.click("#github");
+  await expect(page.locator("#error")).toHaveText(/Couldn't copy your text/);
+  await expect(page.locator("#message")).toHaveValue("Crash on start");
+  await expect.poll(async () => (await calls(page, "open_issues")).length).toBe(1);
 });
 
 test("the panel's bubble button opens the form", async ({ page }) => {

@@ -193,6 +193,45 @@ test.describe("stats: longer periods and dates", () => {
     await expect(page.locator(".seg .menu")).toHaveCount(0);
   });
 
+  test("every tab keeps one window size; a long one scrolls inside it, never sideways", async ({ page }) => {
+    await page.setViewportSize({ width: 460, height: 720 }); // the window
+    const long = stats();
+    long.view.projects = Array.from({ length: 30 }, (_, i) => ({
+      id: `p${i}`, label: `a-project-with-a-rather-long-folder-name-${i}`, total: total(0.1, 20_000, 1, 1), sessions: [],
+    }));
+    const empty = stats();
+    empty.view.total = total(0, 0, 0, 0);
+    empty.view.projects = [];
+    await open(page, "stats.html", { stats: stats(), statsByRange: { session: long, today: empty } });
+    const measure = () => page.locator("#panel").evaluate((el) => ({
+      height: el.getBoundingClientRect().height,
+      inner: el.clientWidth,
+      sideways: el.scrollWidth > el.clientWidth,
+      scrolls: el.scrollHeight > el.clientHeight,
+    }));
+    const first = await measure();
+    expect(first.height).toBe(720);
+    const seen = { week: first };
+    for (const [id, label] of [["session", "5-hour window"], ["today", "Today"]]) {
+      await page.locator(".seg button", { hasText: label }).click();
+      await expect(page.locator(".seg button.on")).toHaveText(label);
+      seen[id] = await measure();
+    }
+    await page.locator("#more").click();
+    await page.locator(".seg .menu button", { hasText: "Dates" }).click();
+    seen.custom = await measure();
+    expect(seen.session.scrolls).toBe(true);
+    expect(seen.today.scrolls).toBe(false);
+    for (const [id, m] of Object.entries(seen)) {
+      expect(m, id).toEqual({ height: 720, inner: first.inner, sideways: false, scrolls: m.scrolls });
+    }
+    // The native window is sized once, never per tab.
+    const sizes = await calls(page, "window.setSize");
+    expect(sizes.length).toBe(1);
+    expect(sizes[0].args[0].width).toBe(460);
+    await shot(page, "stats-one-size");
+  });
+
   test("Dates… asks for a first and last day; Show sends them and they are remembered", async ({ page }) => {
     const chosen = stats();
     chosen.view.total = total(4, 800_000, 9, 1);
@@ -305,7 +344,20 @@ test.describe("stats: % · $ · T", () => {
     s.view.limit.since = new Date(Date.now() - 86400e3).toISOString();
     await page.addInitScript(() => localStorage.setItem("stats-range", "30d")); // a single window never has this note
     await open(page, "stats.html", { stats: s });
-    await expect(page.locator(".summary .hint", { hasText: "Readings of the limit start" })).toHaveText(/days before have no share\.$/);
+    await expect(page.locator(".summary .history-from")).toHaveText(/^Limit history starts .+: days before have no share\.$/);
+  });
+
+  test("a window whose limit history began inside it says from when, to the minute", async ({ page }) => {
+    const s = stats();
+    s.view.measure = "percent";
+    s.view.limit = { window: "weekly", used: 30, unattributed: 20, estimated: 0, since: s.view.from,
+      history_from: new Date(new Date(s.view.from).getTime() + 26 * 3600e3).toISOString() };
+    await open(page, "stats.html", { stats: s });
+    await expect(page.locator(".summary .history-from")).toHaveText(/^Limit history starts .+\d:\d\d.*: use before that has no share, so it shows as Unattributed\.$/);
+    // A window whose history began before it: no note.
+    s.view.limit.history_from = new Date(new Date(s.view.from).getTime() - 3600e3).toISOString();
+    await open(page, "stats.html", { stats: s });
+    await expect(page.locator(".summary .history-from")).toHaveCount(0);
   });
 
   test("in $ or T the share moves to the line below, and Unattributed leaves the list", async ({ page }) => {

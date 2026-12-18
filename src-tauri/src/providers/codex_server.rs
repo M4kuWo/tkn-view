@@ -101,6 +101,7 @@ fn to_reading(account: &Value, limits: &Value) -> Option<Reading> {
         weekly,
         plan: acc["planType"].as_str().map(str::to_string),
         free_resets: free_resets(&limits["rateLimitResetCredits"]),
+        extra: None,
         remote: None,
     })
 }

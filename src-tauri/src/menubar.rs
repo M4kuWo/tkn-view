@@ -74,6 +74,8 @@ mod tests {
             session: session.map(w),
             weekly: weekly.map(w),
             free_resets: None,
+            extra: None,
+            spend: None,
         }
     }
 

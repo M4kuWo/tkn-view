@@ -66,6 +66,9 @@ pub struct SharedAccount {
     /// Codex's banked free resets (older versions leave it out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_resets: Option<crate::model::FreeResets>,
+    /// Claude's extra usage, on or off (older versions leave it out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<crate::model::Extra>,
     /// Unix seconds, on the sending computer's clock.
     pub observed_at: i64,
     pub session: Option<SharedWindow>,
@@ -793,6 +796,7 @@ fn to_reading(a: &SharedAccount, device: Option<&str>, from: &str) -> Option<Rea
         weekly: w(&a.weekly),
         plan: a.plan.clone(),
         free_resets: a.free_resets.clone(),
+        extra: a.extra.clone().and_then(crate::model::Extra::sane),
         remote: Some(Remote { id: a.id.clone(), label: a.label.clone(), device: device.map(String::from), from: from.to_string() }),
     })
 }
@@ -1343,6 +1347,7 @@ mod tests {
             provider: "claude".into(),
             plan: None,
             free_resets: None,
+            extra: None,
             observed_at: Utc::now().timestamp() + 3600,
             session: Some(SharedWindow { used_percent: 10.0, resets_at: None }),
             weekly: None,
@@ -1471,6 +1476,7 @@ mod tests {
             weekly: None,
             plan: None,
             free_resets: None,
+            extra: None,
             remote: Some(Remote { id: "x".into(), label: "X".into(), device: None, from: "x".into() }),
         });
         let found = super::super::new_accounts(&b, &store);
@@ -1618,6 +1624,31 @@ mod tests {
     }
 
     #[test]
+    fn extra_usage_from_another_computer_arrives_checked() {
+        let shared = |extra: serde_json::Value| -> SharedAccount {
+            serde_json::from_value(serde_json::json!({
+                "id": "abc", "label": "", "provider": "claude", "plan": null, "observed_at": 1_700_000_000,
+                "session": { "used_percent": 100.0, "resets_at": null }, "weekly": null, "extra": extra
+            }))
+            .unwrap()
+        };
+        let good = shared(serde_json::json!({ "enabled": true, "currency": "usd", "spent": 4.2, "limit": 50.0, "used_percent": 8.4 }));
+        let x = to_reading(&good, None, "pc").unwrap().extra.unwrap();
+        assert_eq!((x.currency.as_str(), x.spent, x.limit, x.used_percent, x.limit_reached), ("USD", Some(4.2), Some(50.0), Some(8.4), false));
+        let odd = shared(serde_json::json!({ "enabled": true, "currency": "USD", "spent": -1.0, "limit": 0.0, "used_percent": 900.0 }));
+        let x = to_reading(&odd, None, "pc").unwrap().extra.unwrap();
+        assert_eq!((x.spent, x.limit, x.used_percent), (None, None, Some(100.0)));
+        let bad = shared(serde_json::json!({ "enabled": true, "currency": "a very long currency" }));
+        assert!(to_reading(&bad, None, "pc").unwrap().extra.is_none());
+        // An older computer sends no "extra" at all.
+        let old: SharedAccount = serde_json::from_value(serde_json::json!({
+            "id": "abc", "label": "", "provider": "claude", "plan": null, "observed_at": 1_700_000_000, "session": null, "weekly": null
+        }))
+        .unwrap();
+        assert!(old.extra.is_none());
+    }
+
+    #[test]
     fn the_relay_never_gets_emails_or_private_accounts() {
         let mut cfg = computer("pc", vec![
             acc("shared", "Home", 100),
@@ -1649,6 +1680,7 @@ mod tests {
                 weekly: None,
                 plan: None,
                 free_resets: None,
+                extra: None,
                 remote: None,
             });
         }

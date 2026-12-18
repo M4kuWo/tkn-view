@@ -61,7 +61,68 @@ function resetText(iso, weekly) {
 // Both rows are always drawn, so every card keeps the same size and the
 // columns never shift. Without a number: a dashed bar, "—" and `pending`
 // ("Waiting" after a reset) in the reset column.
-function rowHtml(key, w, th, weekly, pending) {
+// Claude's extra usage (a.extra, sent only while it's on): one monthly money
+// budget shared by both windows, so it is drawn on one bar at most, and only
+// once that window's plan limit is used up: the empty bar fills in the
+// extra-usage colour. Both used up: on the window that resets last (that's
+// how long extra usage stays in use); the other shows a plain 0%. Before
+// that, a thin line in the colour on each bar's empty part says it's there.
+function extraRow(a) {
+  if (!a.extra || a.status !== "ok") return null;
+  const out = (w) => !!w && w.left < 0.5;
+  const at = (w) => (w.resets_at ? Date.parse(w.resets_at) : Infinity);
+  if (out(a.session) && out(a.weekly)) return at(a.weekly) >= at(a.session) ? "weekly" : "session";
+  return out(a.session) ? "session" : out(a.weekly) ? "weekly" : null;
+}
+
+function cash(x, currency) {
+  return currency && currency !== "USD" ? `${money(x).slice(1)} ${currency}` : money(x);
+}
+
+// What's left of a capped budget, in percent (null without a cap).
+function extraLeft(x) {
+  if (x.used_percent != null) return Math.max(0, Math.min(100, 100 - x.used_percent));
+  if (x.limit && x.spent != null) return Math.max(0, Math.min(100, 100 - (x.spent / x.limit) * 100));
+  return null;
+}
+
+// The foot's note for a card on extra usage, and its tooltip.
+function extraNote(x, w) {
+  const back = `Plan limit back in ${resetText(w.resets_at, false).main}`;
+  if (x.limit_reached) return { text: "Extra usage used up", cls: "bad", title: `The extra usage budget is spent. ${back}.` };
+  const left = extraLeft(x);
+  let text = "Extra usage on";
+  if (x.limit && x.spent != null) text = `Extra · ${cash(Math.max(0, x.limit - x.spent), x.currency)} of ${cash(x.limit, x.currency)} left`;
+  else if (left != null) text = `Extra · ${Math.round(left)}% left`;
+  else if (x.spent != null) text = `Extra · ${cash(x.spent, x.currency)} spent`;
+  return { text, cls: "extra", title: `The plan limit is used up; extra usage keeps you going, billed per use. ${back}.` };
+}
+
+function extraRowHtml(key, w, x, weekly) {
+  const r = resetText(w.resets_at, weekly);
+  const left = extraLeft(x);
+  let fill, pct, money = false;
+  if (x.limit_reached) {
+    fill = `<i class="red" style="width:100%"></i>`;
+    pct = "0%";
+  } else if (left != null) {
+    fill = `<i class="extra" style="width:${left}%"></i>`;
+    if (x.limit && x.spent != null) { pct = cash(Math.max(0, x.limit - x.spent), x.currency); money = true; }
+    else pct = `${Math.round(left)}%`;
+  } else {
+    fill = `<i class="extra striped" style="width:100%"></i>`;
+    pct = x.spent != null ? cash(x.spent, x.currency) : "—";
+    money = x.spent != null;
+  }
+  return `<div class="row on-extra${x.limit_reached ? " used-up" : ""}">
+    <span class="key">${key}</span>
+    <span class="bar">${fill}</span>
+    <span class="pct${money ? " money" : ""}">${pct}</span>
+    <span class="reset"><div class="main">${r.main}</div>${r.day ? `<div class="day">${r.day}</div>` : ""}</span>
+  </div>`;
+}
+
+function rowHtml(key, w, th, weekly, pending, hint) {
   if (!w) {
     return `<div class="row empty">
       <span class="key">${key}</span>
@@ -74,7 +135,7 @@ function rowHtml(key, w, th, weekly, pending) {
   const r = resetText(w.resets_at, weekly);
   return `<div class="row">
     <span class="key">${key}</span>
-    <span class="bar"><i class="${colorFor(w.left, th)}" style="width:${Math.max(left, 0)}%"></i></span>
+    <span class="bar${hint ? " extra-on" : ""}"><i class="${colorFor(w.left, th)}" style="width:${Math.max(left, 0)}%"></i></span>
     <span class="pct">${left}%</span>
     <span class="reset"><div class="main">${r.main}</div>${r.day ? `<div class="day">${r.day}</div>` : ""}</span>
   </div>`;
@@ -106,17 +167,80 @@ function freeResetsHtml(f) {
     + `<span class="fr-tip" role="tooltip"><strong>${esc(head)}</strong>${lines.map((l) => `<span>${esc(l)}</span>`).join("")}</span></span>`;
 }
 
+// Pay-per-use accounts (provider "claude-api"): money, not limits.
+// D = today, with the last 14 days as small columns (no end to fill up to).
+// M = this month: with the user's own limit, a bar that empties like the
+// others; without one, a bar that grows against last month's total.
+function money(x) {
+  if (x >= 999.5) return `$${(x / 1000).toFixed(1)}k`;
+  if (x >= 9.995) return `$${Math.round(x)}`;
+  return `$${x.toFixed(2)}`;
+}
+
+const MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+
+function spendRows(sp, th) {
+  const top = Math.max(...sp.days, 0.01);
+  const cols = sp.days
+    .map((x, i) => `<i class="${i === sp.days.length - 1 ? "today" : ""}" style="height:${Math.max(x > 0 ? 12 : 0, (x / top) * 100)}%"></i>`)
+    .join("");
+  const day = resetText(sp.day_resets_at, false);
+  const month = resetText(sp.month_resets_at, false);
+  const monthName = MONTHS[new Date(sp.month_resets_at).getMonth()];
+  const dayTitle = `Today: ${money(sp.today)} (≈ list price). Columns: the last 14 days.`;
+  let bar, pct, monthTitle;
+  if (sp.monthly_limit) {
+    const left = Math.max(0, Math.min(100, 100 - (sp.month / sp.monthly_limit) * 100));
+    bar = `<span class="bar"><i class="${colorFor(left, th)}" style="width:${left}%"></i></span>`;
+    pct = `${Math.round(left)}%`;
+    monthTitle = `This month: ${money(sp.month)} of your ${money(sp.monthly_limit)} limit`;
+  } else {
+    const of = Math.max(sp.last_month || 0, sp.month, 0.01);
+    bar = `<span class="bar grow"><i style="width:${(sp.month / of) * 100}%"></i></span>`;
+    pct = money(sp.month);
+    monthTitle = `This month: ${money(sp.month)}${sp.last_month ? `; the bar is full at last month's ${money(sp.last_month)}` : ""}`;
+  }
+  return `<div class="rows">
+    <div class="row spend" title="${esc(dayTitle)}">
+      <span class="key">D</span>
+      <span class="bar cols">${cols}</span>
+      <span class="pct money">${money(sp.today)}</span>
+      <span class="reset"><div class="main">${day.main}</div><div class="day">TODAY</div></span>
+    </div>
+    <div class="row spend" title="${esc(monthTitle)}">
+      <span class="key">M</span>
+      ${bar}
+      <span class="pct${sp.monthly_limit ? "" : " money"}">${pct}</span>
+      <span class="reset"><div class="main">${month.main}</div><div class="day">${monthName} 1</div></span>
+    </div>
+  </div>`;
+}
+
 function cardHtml(a, th) {
   const brand = `<div class="brand"><span class="logo">${LOGOS[a.provider] || ""}${freeResetsHtml(a.free_resets)}</span><span class="label">${esc(a.label)}</span></div>`;
   const ok = a.status === "ok";
   const pending = ok ? "Waiting" : "";
-  const rows = `<div class="rows">
-    ${rowHtml("S", ok ? a.session : null, th, false, a.session ? "" : pending)}
-    ${rowHtml("W", ok ? a.weekly : null, th, true, a.weekly ? "" : pending)}
+  const sp = ok && a.spend;
+  const api = a.provider === "claude-api";
+  const ex = extraRow(a);
+  const x = a.extra;
+  const hint = !!x && ok && !ex;
+  const row = (key, w, weekly, which) => ex === which
+    ? extraRowHtml(key, w, x, weekly)
+    : rowHtml(key, ok ? w : null, th, weekly, w ? "" : pending, hint);
+  const rows = sp ? spendRows(sp, th) : `<div class="rows">
+    ${row(api ? "D" : "S", a.session, false, "session")}
+    ${row(api ? "M" : "W", a.weekly, true, "weekly")}
   </div>`;
   let left = metaHtml(a);
   let note = "";
-  if (ok && a.warning) {
+  if (ex) {
+    const n = extraNote(x, a[ex]);
+    note = `<span class="note ${n.cls}" title="${esc(n.title)}">${esc(n.text)}</span>`;
+  } else if (sp) {
+    const text = sp.monthly_limit ? `${money(sp.month)} of ${money(sp.monthly_limit)}` : "Pay per use";
+    note = `<span class="note" title="Estimated at list price from Claude Code's own session costs">${esc(text)}</span>`;
+  } else if (ok && a.warning) {
     note = `<span class="note warn" title="${esc(a.warning)}">${esc(a.warning)}</span>`;
   } else if (!ok) {
     const title = a.status === "setup" ? "Not connected" : "Can't update";
@@ -124,7 +248,9 @@ function cardHtml(a, th) {
     left = `<span class="meta" title="${esc(msg)}">${esc(msg)}</span>`;
     note = `<span class="note ${a.status === "setup" ? "warn" : "bad"}">${title}</span>`;
   }
-  return `<article class="card ${a.status}" data-id="${esc(a.id)}" title="Stats: where this account's usage went">${brand}${rows}<div class="foot">${left}${note}</div></article>`;
+  // Stats reads plan accounts' logs; a pay-per-use card opens nothing yet.
+  const stats = api ? "" : ` title="Stats: where this account's usage went"`;
+  return `<article class="card ${a.status}${api ? " api" : ""}" data-id="${esc(a.id)}"${stats}>${brand}${rows}<div class="foot">${left}${note}</div></article>`;
 }
 
 function agoText(iso) {
@@ -231,6 +357,34 @@ function demoSnapshot() {
   };
 }
 
+// A pay-per-use account's money, as the app sends it.
+function spendSample(limit) {
+  const midnight = new Date(); midnight.setHours(24, 0, 0, 0);
+  const next = new Date(); next.setMonth(next.getMonth() + 1, 1); next.setHours(0, 0, 0, 0);
+  return {
+    currency: "USD", today: 2.84, month: 36.4, last_month: 52.1, monthly_limit: limit,
+    days: [3.1, 4.2, 0.6, 0.4, 2.9, 3.6, 5.1, 2.2, 3.3, 0.8, 0.5, 4.4, 3.9, 2.84],
+    day_resets_at: midnight.toISOString(), month_resets_at: next.toISOString(),
+  };
+}
+
+// Claude cards with extra usage on, as the app sends them.
+function extraSamples(base, ago) {
+  const soon = new Date(Date.now() + 70 * 60000).toISOString();
+  const out = { left: 0, resets_at: soon };
+  const on = (more) => ({ enabled: true, currency: "USD", limit_reached: false, ...more });
+  const card = (id, label, extra, session, weekly) => ({
+    ...base, id, label, source: "usage-cache", data_at: ago(4), session: session || base.session, weekly: weekly || base.weekly, extra,
+  });
+  return [
+    card("x1", "Extra on", on({ spent: 0 })),
+    card("x2", "No cap", on({ spent: 4.2 }), out),
+    card("x3", "Capped", on({ spent: 18, limit: 50, used_percent: 36 }), out),
+    card("x4", "Used up", on({ spent: 50, limit: 50, used_percent: 100, limit_reached: true }), out),
+    card("x5", "Both out", on({ spent: 4.2 }), out, { left: 0, resets_at: base.weekly.resets_at }),
+  ];
+}
+
 // index.html#states: every card state at once, to check that sizes match.
 function statesSnapshot() {
   const s = demoSnapshot();
@@ -242,6 +396,11 @@ function statesSnapshot() {
     { id: "x", label: "CLD2", provider: "claude", status: "setup", message: "Waiting for the first reading" },
     { id: "z", label: "Claude 12345", provider: "claude", status: "ok", source: "statusline", data_at: ago(1), session: s.accounts[0].session, weekly: s.accounts[0].weekly },
     { id: "y", label: "GPT", provider: "codex", status: "error", message: "can't start codex: program not found (a long message that has to be cut)" },
+    { id: "api", label: "Claude API", provider: "claude-api", status: "ok", source: "statusline", data_at: ago(3), spend: spendSample(null) },
+    { id: "api2", label: "API 2", provider: "claude-api", status: "ok", source: "statusline", data_at: ago(3), spend: spendSample(50) },
+    { id: "api3", label: "API 3", provider: "claude-api", status: "setup", message: "Waiting for the first reply in Claude Code" },
+    // Claude's extra usage: available, in use (no cap / a cap), used up, both windows used up.
+    ...extraSamples(s.accounts[0], ago),
   ];
   return s;
 }
@@ -282,7 +441,7 @@ async function init() {
   document.getElementById("cards").addEventListener("click", (e) => {
     if (e.target.closest(".first-settings") && T) return T.core.invoke("open_settings");
     // A card opens its account's stats.
-    const card = e.target.closest(".card[data-id]");
+    const card = e.target.closest(".card[data-id]:not(.api)");
     if (card && T) T.core.invoke("open_stats", { account: card.dataset.id });
   });
   document.getElementById("move").addEventListener("mousedown", (e) => {

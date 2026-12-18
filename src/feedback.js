@@ -72,14 +72,16 @@ async function send() {
   sending = true;
   $("sent").hidden = true;
   render();
+  const message = $("message").value;
   try {
     await call("send_feedback", {
       kind,
-      message: $("message").value,
+      message,
       contact: $("contact").value,
       includeDetails: $("include").checked,
     });
-    $("message").value = "";
+    // Cleared only if it's still what was sent (not edited while sending).
+    if ($("message").value === message) $("message").value = "";
     $("sent").textContent = "Sent. Thank you!";
     $("sent").hidden = false;
   } catch (e) {
@@ -94,7 +96,10 @@ async function github() {
   const text = [`${kind === "bug" ? "Bug" : "Idea"}: ${$("message").value.trim()}`, $("include").checked ? `\n${info.details}` : ""].join("\n");
   try {
     await navigator.clipboard.writeText(text);
-  } catch {}
+  } catch {
+    // The text stays in the form: say so, then still open the page.
+    showError("Couldn't copy your text: select it in the form and copy it yourself.");
+  }
   try {
     await call("open_issues");
   } catch (e) {

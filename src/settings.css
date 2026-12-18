@@ -263,3 +263,12 @@ input.code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; le
 .feedback .send-row { display: flex; align-items: center; gap: 12px; }
 .feedback .send-row .sent { margin: 0; color: var(--green); font-weight: 600; }
 .feedback .send-row[hidden], .feedback #no-inbox[hidden] { display: none; }
+
+/* A pay-per-use account's optional monthly limit (under its name) */
+.acct .limit { display: flex; align-items: center; gap: 4px; margin-top: 3px; padding-left: 7px; color: var(--muted); font-size: 11px; font-weight: 600; }
+.acct .limit-input {
+  width: 64px; font: inherit; font-size: 12px; color: var(--text); background: #0d0f13;
+  border: 1px solid #353a45; border-radius: 6px; padding: 1px 6px; outline: none;
+}
+.acct .limit-input:focus { border-color: #5d6472; }
+.acct .limit-input::placeholder { color: var(--muted); }

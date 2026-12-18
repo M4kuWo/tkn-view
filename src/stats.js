@@ -7,8 +7,10 @@
 // Runs standalone in a browser with sample data.
 
 const T = window.__TAURI__;
+// One size for every tab (user 2026-12-14): switching ranges never resizes
+// the window; a longer tab scrolls inside it.
 const WIDTH = 460;
-const MAX_HEIGHT = 720;
+const HEIGHT = 720;
 
 const ICON = {
   close: `<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>`,
@@ -114,6 +116,10 @@ function timeText(iso, withDay) {
 
 function dateText(iso, withYear) {
   return new Date(iso).toLocaleDateString([], { day: "numeric", month: "short", ...(withYear ? { year: "numeric" } : {}) });
+}
+
+function whenText(iso) {
+  return new Date(iso).toLocaleString([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
 }
 
 function sameDay(a, b) {
@@ -280,8 +286,13 @@ function summary(v, tool) {
   const noReadings = isWindow() && !v.approximate && !v.limit
     ? `<p class="hint">No reading of this window's limit yet, so each project's share isn't known; ${v.can_cost ? "cost" : "tokens"} instead.</p>`
     : "";
-  const partly = v.measure === "percent" && !isWindow() && new Date(v.limit.since) > new Date(v.from)
-    ? `<p class="hint">Readings of the limit start ${esc(dateText(v.limit.since, true))}: days before have no share.</p>`
+  // Before the first reading of the limit, use can only be Unattributed: say
+  // when the history begins (to the minute inside a window).
+  const begun = v.limit && (v.limit.history_from || v.limit.since);
+  const partly = v.measure === "percent" && begun && new Date(begun) > new Date(v.from)
+    ? `<p class="hint history-from">Limit history starts ${esc(isWindow() ? whenText(begun) : dateText(begun, true))}: ${isWindow()
+      ? "use before that has no share, so it shows as Unattributed."
+      : "days before have no share."}</p>`
     : "";
   const nav = isWindow() && (v.prev || v.next)
     ? `<button class="wnav" id="prev" ${v.prev ? "" : "disabled"} title="The window before" aria-label="The window before">${ICON.left}</button>`
@@ -488,12 +499,16 @@ function render() {
   fit();
 }
 
-// Size the native window to the content, then show it (first time only).
+// Give the native window its one size (shorter on a small screen), then
+// show it (first time only).
+function windowHeight() {
+  const room = (window.screen && window.screen.availHeight) || HEIGHT;
+  return Math.max(360, Math.min(HEIGHT, room - 40));
+}
 function fit() {
   if (!T) return;
-  const h = Math.min(MAX_HEIGHT, Math.ceil(document.getElementById("panel").scrollHeight));
   const win = T.window.getCurrentWindow();
-  win.setSize(new T.dpi.LogicalSize(WIDTH, h)).catch(() => {});
+  if (!shown) win.setSize(new T.dpi.LogicalSize(WIDTH, windowHeight())).catch(() => {});
   if (!shown) {
     shown = true;
     win.show().then(() => win.setFocus()).catch(() => {});

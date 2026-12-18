@@ -67,6 +67,11 @@
       settingsChanged();
     },
     set_menu_bar_account: ({ account }) => Object.assign(fake.settings, { menu_bar_account: account }),
+    set_spend_limit: ({ account, limit }) => {
+      fake.settings.spend_limits = { ...(fake.settings.spend_limits || {}) };
+      if (limit) fake.settings.spend_limits[account] = limit;
+      else delete fake.settings.spend_limits[account];
+    },
     set_model_titles: ({ on }) => Object.assign(fake.settings, { model_titles: on }),
     set_sync: ({ names, order, titles }) => Object.assign(fake.settings, { sync_names: names, sync_order: order, sync_titles: titles }),
     set_device_name: ({ name }) => {
@@ -99,7 +104,8 @@
     open_feedback: () => null,
     open_issues: () => null,
     feedback_info: () => clone(fake.feedbackInfo || { available: true, max_message: 5000, details: "App: TKN View 0.1.4\nSystem: Windows x86_64\nAccounts: 1 Claude, 1 Codex (0 from other computers)" }),
-    send_feedback: () => {
+    send_feedback: async () => {
+      if (fake.sendDelay) await new Promise((r) => setTimeout(r, fake.sendDelay));
       if (fake.sendError) throw fake.sendError;
       return 7;
     },

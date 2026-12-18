@@ -21,3 +21,5 @@ const TKN_MARK = `<svg class="tkn-mark" viewBox="0 0 32 22" aria-hidden="true">
 /** Mark + "TKN View" side by side (the wordmark's colours). */
 const TKN_LOGO = `<span class="tkn-logo">${TKN_MARK}<span class="tkn-word"><b>TKN</b> <i>View</i></span></span>`;
 
+// Pay-per-use Claude Code (an API key or a Console login): Claude's mark.
+LOGOS["claude-api"] = LOGOS.claude;

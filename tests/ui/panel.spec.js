@@ -1,6 +1,6 @@
 // The usage panel (src/index.html). Each test: what to do, what to expect.
 const { test, expect } = require("@playwright/test");
-const { card, snapshot, open, calls, shot, ago } = require("./helpers");
+const { card, snapshot, open, calls, shot, ago, win } = require("./helpers");
 
 test.describe("panel", () => {
   test.beforeEach(async ({ page }) => {
@@ -194,4 +194,129 @@ test("a newer version shows Update; clicking it installs, once", async ({ page }
 test("a copy that doesn't update itself never shows Update", async ({ page }) => {
   await open(page, "index.html", { snapshot: snapshot(), update: { current: "0.1.0", enabled: false, available: "0.2.0" } });
   await expect(page.locator("#update")).toBeHidden();
+});
+
+// Pay-per-use accounts (an API key): money spent, not limits left.
+function spend(over) {
+  const midnight = new Date(); midnight.setHours(24, 0, 0, 0);
+  const next = new Date(); next.setMonth(next.getMonth() + 1, 1); next.setHours(0, 0, 0, 0);
+  return {
+    currency: "USD", today: 2.84, month: 36.4, last_month: 52.1, monthly_limit: null,
+    days: [3.1, 4.2, 0.6, 0.4, 2.9, 3.6, 5.1, 2.2, 3.3, 0.8, 0.5, 4.4, 3.9, 2.84],
+    day_resets_at: midnight.toISOString(), month_resets_at: next.toISOString(), ...over,
+  };
+}
+
+test.describe("pay-per-use cards", () => {
+  const api = (over) => card({ id: "api", label: "Claude API", provider: "claude-api", session: null, weekly: null, ...over });
+
+  test("no limit: today and the month in dollars; the month bar grows toward last month", async ({ page }) => {
+    await open(page, "index.html", { snapshot: snapshot([card({ label: "Work" }), api({ spend: spend() })]) });
+    const c = page.locator(".card").nth(1);
+    await expect(c.locator(".row .key")).toHaveText(["D", "M"]);
+    await expect(c.locator(".pct")).toHaveText(["$2.84", "$36"]);
+    await expect(c.locator(".bar.cols > i")).toHaveCount(14);
+    await expect(c.locator(".bar.cols > i.today")).toHaveCount(1);
+    const grow = await c.locator(".bar.grow > i").evaluate((e) => parseFloat(e.style.width));
+    expect(grow).toBeCloseTo((36.4 / 52.1) * 100, 1);
+    await expect(c.locator(".note")).toHaveText("Pay per use");
+    await expect(c.locator(".row .day").last()).toHaveText(/^[A-Z]{3} 1$/);
+    // Same size as a plan card.
+    const heights = await page.locator(".card").evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height));
+    expect(new Set(heights).size, `heights: ${heights}`).toBe(1);
+    await shot(page, "panel-api");
+  });
+
+  test("with the user's own limit: the month empties like a plan, coloured by what's left", async ({ page }) => {
+    await open(page, "index.html", { snapshot: snapshot([api({ spend: spend({ monthly_limit: 50 }) })]) });
+    const c = page.locator(".card");
+    await expect(c.locator(".pct")).toHaveText(["$2.84", "27%"]); // 36.40 of 50 spent
+    await expect(c.locator(".row").nth(1).locator(".bar > i")).toHaveClass("amber");
+    await expect(c.locator(".note")).toHaveText("$36 of $50");
+  });
+
+  test("before the first reply it waits; clicking it opens no stats", async ({ page }) => {
+    await open(page, "index.html", { snapshot: snapshot([api({ status: "setup", message: "Waiting for the first reply in Claude Code" })]) });
+    const c = page.locator(".card");
+    await expect(c.locator(".row .key")).toHaveText(["D", "M"]);
+    await expect(c.locator(".note")).toHaveText("Not connected");
+    await c.click();
+    expect(await calls(page, "open_stats")).toHaveLength(0);
+  });
+});
+
+test.describe("Claude extra usage", () => {
+  const on = (over) => ({ enabled: true, currency: "USD", limit_reached: false, ...over });
+  const out = win(0, 70); // the 5-hour limit used up, back in 70 minutes
+
+  test("available: a thin line on each bar's empty part, no note", async ({ page }) => {
+    await open(page, "index.html", { snapshot: snapshot([card({ extra: on({ spent: 0 }) }), card({ id: "plain" })]) });
+    const [c, plain] = [page.locator(".card").nth(0), page.locator(".card").nth(1)];
+    await expect(c.locator(".bar.extra-on")).toHaveCount(2);
+    await expect(c.locator(".pct")).toHaveText(["80%", "60%"]);
+    await expect(c.locator(".note")).toHaveCount(0);
+    await expect(plain.locator(".bar.extra-on")).toHaveCount(0);
+  });
+
+  test("in use with no cap: the used-up window fills striped and shows what's spent", async ({ page }) => {
+    await open(page, "index.html", { snapshot: snapshot([card({ session: out, extra: on({ spent: 4.2 }) })]) });
+    const c = page.locator(".card");
+    const s = c.locator(".row").nth(0);
+    await expect(s).toHaveClass(/on-extra/);
+    await expect(s.locator(".bar > i")).toHaveClass("extra striped");
+    await expect(s.locator(".bar > i")).toHaveAttribute("style", "width:100%");
+    await expect(c.locator(".pct")).toHaveText(["$4.20", "60%"]);
+    await expect(s.locator(".reset .main")).toHaveText(/^1h 1\dm$/); // plan back
+    await expect(c.locator(".note")).toHaveText("Extra · $4.20 spent");
+    await expect(c.locator(".note")).toHaveClass(/extra/);
+    await expect(c.locator(".note")).toHaveAttribute("title", /Plan limit back in 1h 1\dm/);
+    // The other window is drawn as usual, without the line (the budget shows once).
+    await expect(c.locator(".row").nth(1).locator(".bar")).not.toHaveClass(/extra-on/);
+  });
+
+  test("in use with a cap: the fill is what's left of the budget", async ({ page }) => {
+    await open(page, "index.html", { snapshot: snapshot([card({ session: out, extra: on({ spent: 18, limit: 50, used_percent: 36 }) })]) });
+    const c = page.locator(".card");
+    await expect(c.locator(".row").nth(0).locator(".bar > i")).toHaveClass("extra");
+    await expect(c.locator(".row").nth(0).locator(".bar > i")).toHaveAttribute("style", "width:64%");
+    await expect(c.locator(".pct")).toHaveText(["$32", "60%"]);
+    await expect(c.locator(".note")).toHaveText("Extra · $32 of $50 left");
+  });
+
+  test("a cap known only as a percent shows the percent left", async ({ page }) => {
+    await open(page, "index.html", { snapshot: snapshot([card({ session: out, extra: on({ spent: 18, used_percent: 36 }) })]) });
+    const c = page.locator(".card");
+    await expect(c.locator(".pct").first()).toHaveText("64%");
+    await expect(c.locator(".note")).toHaveText("Extra · 64% left");
+  });
+
+  test("the cap reached: the fill turns red and says it's used up", async ({ page }) => {
+    await open(page, "index.html", { snapshot: snapshot([card({ session: out, extra: on({ spent: 50, limit: 50, used_percent: 100, limit_reached: true }) })]) });
+    const c = page.locator(".card");
+    await expect(c.locator(".row").nth(0)).toHaveClass(/used-up/);
+    await expect(c.locator(".row").nth(0).locator(".bar > i")).toHaveClass("red");
+    await expect(c.locator(".pct").first()).toHaveText("0%");
+    await expect(c.locator(".note")).toHaveText("Extra usage used up");
+    await expect(c.locator(".note")).toHaveClass(/bad/);
+  });
+
+  test("both windows used up: the budget goes on the one that resets last, the other is a plain 0%", async ({ page }) => {
+    await open(page, "index.html", { snapshot: snapshot([card({ session: out, weekly: win(0, 3000), extra: on({ spent: 4.2 }) })]) });
+    const rows = page.locator(".card .row");
+    await expect(rows.nth(0)).not.toHaveClass(/on-extra/);
+    await expect(rows.nth(0).locator(".pct")).toHaveText("0%");
+    await expect(rows.nth(1)).toHaveClass(/on-extra/);
+    await expect(rows.nth(1).locator(".pct")).toHaveText("$4.20");
+  });
+
+  test("every extra-usage card keeps the size of the others", async ({ page }) => {
+    // The page's own preview of every card state (opened as a file, no app).
+    const url = require("url").pathToFileURL(require("path").join(__dirname, "../../src/index.html")).href;
+    await page.goto(`${url}#states`);
+    await expect(page.locator(".card")).toHaveCount(14);
+    const heights = await page.locator(".card").evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height));
+    expect(new Set(heights).size, `heights: ${heights}`).toBe(1);
+    await expect(page.locator(".row.on-extra")).toHaveCount(4);
+    await shot(page, "panel-extra-states");
+  });
 });

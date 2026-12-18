@@ -100,24 +100,57 @@ pub fn body(kind: &str, message: &str, contact: &str, details: Option<&str>) -> 
     if contact.chars().count() > MAX_CONTACT {
         return Err("The reply address is too long".into());
     }
+    // The app's version and system go only with the details (they are in
+    // them): unticked, none of it is sent.
+    let app = |v: &'static str| if details.is_some() { v } else { "" };
     Ok(serde_json::json!({
         "kind": kind,
         "message": message,
         "contact": contact,
         "details": details.unwrap_or(""),
         "app": {
-            "version": env!("CARGO_PKG_VERSION"),
-            "flavor": crate::flavor::NAME,
-            "os": os_name(),
-            "arch": std::env::consts::ARCH,
+            "version": app(env!("CARGO_PKG_VERSION")),
+            "flavor": app(crate::flavor::NAME),
+            "os": app(os_name()),
+            "arch": app(std::env::consts::ARCH),
         },
     }))
+}
+
+/// The details last shown in the form: sent as they were seen, not made
+/// again at sending (a count or a switch may have changed meanwhile).
+static SHOWN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn remember_shown(details: &str) {
+    *SHOWN.lock().unwrap() = Some(details.to_string());
+}
+
+pub fn shown() -> Option<String> {
+    SHOWN.lock().unwrap().clone()
+}
+
+/// What the inbox's answer means: the report's id only for a clear yes.
+fn outcome(status: u16, reply: &serde_json::Value) -> Result<u64, String> {
+    if (200..300).contains(&status) {
+        return match (reply["ok"].as_bool(), reply["id"].as_u64()) {
+            (Some(true), Some(id)) if id > 0 => Ok(id),
+            _ => Err("The server's answer was unclear: the report may not have arrived".into()),
+        };
+    }
+    // The server's own reason, only if short and plain.
+    let reason = reply["error"].as_str().filter(|s| s.len() < 120 && s.chars().all(|c| !c.is_control())).unwrap_or("");
+    Err(match status {
+        429 => "Too many reports for now; try again later".into(),
+        _ if !reason.is_empty() => format!("Not sent: {reason}"),
+        _ => format!("Not sent (server answered {status})"),
+    })
 }
 
 /// Send one report. The client follows no redirects (`AppState::http`).
 pub async fn send(http: &reqwest::Client, url: &str, body: &serde_json::Value) -> Result<u64, String> {
     let started = std::time::Instant::now();
-    let res = http.post(url).json(body).timeout(std::time::Duration::from_secs(20)).send().await;
+    // No version in the request either (the shared client's agent names it).
+    let res = http.post(url).header(reqwest::header::USER_AGENT, "tknview").json(body).timeout(std::time::Duration::from_secs(20)).send().await;
     let ms = started.elapsed().as_millis() as u64;
     let res = match res {
         Ok(r) => r,
@@ -129,16 +162,7 @@ pub async fn send(http: &reqwest::Client, url: &str, body: &serde_json::Value) -
     let status = res.status().as_u16();
     crate::reqlog::record("", "feedback", serde_json::json!({ "status": status, "ms": ms }));
     let reply: serde_json::Value = res.json().await.unwrap_or_default();
-    if (200..300).contains(&status) {
-        return Ok(reply["id"].as_u64().unwrap_or(0));
-    }
-    // The server's own reason, only if short and plain.
-    let reason = reply["error"].as_str().filter(|s| s.len() < 120).unwrap_or("");
-    Err(match status {
-        429 => "Too many reports for now; try again in an hour".into(),
-        _ if !reason.is_empty() => format!("Not sent: {reason}"),
-        _ => format!("Not sent (server answered {status})"),
-    })
+    outcome(status, &reply)
 }
 
 #[cfg(test)]
@@ -161,6 +185,8 @@ mod tests {
             session: None,
             weekly: None,
             free_resets: None,
+            extra: None,
+            spend: None,
         }
     }
 
@@ -206,8 +232,25 @@ mod tests {
         assert_eq!(b["contact"], "me@example.com");
         assert_eq!(b["details"], "App: x");
         assert_eq!(b["kind"], "idea");
+        assert_eq!(b["app"]["version"], env!("CARGO_PKG_VERSION"));
+        // Unticked: no details, and no version or system either.
         let none = body("bug", "hi", "", None).unwrap();
         assert_eq!(none["details"], "");
+        for k in ["version", "flavor", "os", "arch"] {
+            assert_eq!(none["app"][k], "", "{k} sent without the details");
+        }
+    }
+
+    #[test]
+    fn only_a_clear_yes_counts_as_sent() {
+        use serde_json::json;
+        assert_eq!(outcome(200, &json!({ "ok": true, "id": 7 })), Ok(7));
+        for unclear in [json!(null), json!({ "id": 7 }), json!({ "ok": true }), json!({ "ok": true, "id": 0 }), json!({ "ok": false, "id": 3 })] {
+            assert!(outcome(200, &unclear).is_err(), "{unclear}");
+        }
+        assert_eq!(outcome(429, &json!({ "error": "too many" })), Err("Too many reports for now; try again later".into()));
+        assert_eq!(outcome(400, &json!({ "error": "message missing" })), Err("Not sent: message missing".into()));
+        assert_eq!(outcome(400, &json!({ "error": "bad\u{1b}[2J" })), Err("Not sent (server answered 400)".into()));
     }
 
     #[test]

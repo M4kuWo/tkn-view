@@ -274,6 +274,12 @@ pub fn statusline(home: &Path, claude_dir: &Path, from_env: bool, raw: &str, col
     if let Some(name) = Path::new(cwd).file_name() {
         parts.push(name.to_string_lossy().to_string());
     }
+    if session.is_none() && weekly.is_none() {
+        if let Some(today) = spend_today(home, claude_dir, from_env) {
+            parts.push(format!("${today:.2} today"));
+            return parts.join(" | ");
+        }
+    }
     parts.push(format!("S {}", fmt_left(session.as_ref(), false, color)));
     parts.push(format!("W {}", fmt_left(weekly.as_ref(), true, color)));
     parts.join(" | ")
@@ -296,7 +302,9 @@ fn record(home: &Path, claude_dir: &Path, from_env: bool, data: &Value) -> Resul
     let rl = &data["rate_limits"];
     let (session, weekly) = (window(&rl["five_hour"]), window(&rl["seven_day"]));
     if session.is_none() && weekly.is_none() {
-        return Ok(()); // no limits in this update (e.g. before the first reply)
+        // No plan limits in this update: before the first reply, or an
+        // account that pays per use (API key, Console login).
+        return record_spend(home, claude_dir, from_env, data);
     }
     let file = claude_state_file(home, claude_dir, from_env);
     let Some(bytes) = read_bytes(&file)? else { return Ok(()) };
@@ -318,6 +326,109 @@ fn record(home: &Path, claude_dir: &Path, from_env: bool, data: &Value) -> Resul
     write_json(&state_dir(home).join("latest").join(format!("claude-{key}.json")), &reading)?;
     append_history(&state_dir(home).join("history").join(format!("claude-{key}.jsonl")), &reading);
     Ok(())
+}
+
+/// The sign-in a pay-per-use Claude Code runs under: its Console login's
+/// e-mail if it has one, otherwise its config folder (an API key has no
+/// name, and the key itself is never read). Shared with the app
+/// (`providers::push_files::read_spend`).
+pub fn spend_identity(email: Option<&str>, claude_dir: &Path) -> String {
+    match email.filter(|e| !e.is_empty()) {
+        Some(e) => e.to_string(),
+        None => claude_dir.to_string_lossy().to_string(),
+    }
+}
+
+/// Session files older than this are removed when a new session starts.
+const SPEND_KEEP_DAYS: u64 = 400;
+
+/// Money spent per day, for accounts without plan limits. Claude Code
+/// reports each session's cost so far (`cost.total_cost_usd`, at list
+/// price); each session keeps one small file with its last total and what
+/// it added per local day, so two sessions never write the same file.
+/// Skipped for a login that has plan limits (its readings are in
+/// `latest/`): its first status line before any limit arrives is not
+/// pay-per-use.
+fn record_spend(home: &Path, claude_dir: &Path, from_env: bool, data: &Value) -> Result<(), String> {
+    let Some(cost) = data["cost"]["total_cost_usd"].as_f64().filter(|c| c.is_finite() && *c > 0.0) else { return Ok(()) };
+    let Some(session) = data["session_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) else {
+        return Ok(());
+    };
+    let file = claude_state_file(home, claude_dir, from_env);
+    let email = match read_bytes(&file)? {
+        Some(bytes) => serde_json::from_slice::<ClaudeState>(&bytes)
+            .ok()
+            .and_then(|s| s.oauth_account)
+            .and_then(|a| a.email_address)
+            .filter(|e| !e.is_empty()),
+        None => None,
+    };
+    if let Some(e) = &email {
+        if state_dir(home).join("latest").join(format!("claude-{}.json", account_key(e))).exists() {
+            return Ok(()); // a plan account: its numbers are the limits
+        }
+    }
+    let identity = spend_identity(email.as_deref(), claude_dir);
+    let dir = state_dir(home).join("spend").join(format!("claude-{}", account_key(&identity)));
+    let path = dir.join(format!("{session}.json"));
+    let old = read_json(&path).ok().flatten();
+    if old.is_none() {
+        prune_spend(&dir);
+    }
+    let last = old.as_ref().and_then(|o| o["cost"].as_f64()).unwrap_or(0.0);
+    // A lower total means Claude Code counted again from zero (a resumed
+    // session): all of it is new.
+    let added = if cost >= last { cost - last } else { cost };
+    if added <= 0.0 && old.is_some() {
+        return Ok(());
+    }
+    let mut days = old.as_ref().map(|o| o["days"].clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let before = days[&today].as_f64().unwrap_or(0.0);
+    days[&today] = json!(before + added);
+    let v = json!({
+        "v": 1,
+        "provider": "claude-api",
+        "account": identity, // local only, like `latest/`
+        "config_dir": claude_dir.to_string_lossy(),
+        "cost": cost,
+        "days": days,
+        "updated_at": now(),
+    });
+    write_json(&path, &v)
+}
+
+fn prune_spend(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let keep = Duration::from_secs(SPEND_KEEP_DAYS * 86400);
+    for e in entries.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > keep);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Today's spend for the status line of a pay-per-use account.
+fn spend_today(home: &Path, claude_dir: &Path, from_env: bool) -> Option<f64> {
+    let bytes = read_bytes(&claude_state_file(home, claude_dir, from_env)).ok().flatten();
+    let email = bytes
+        .and_then(|b| serde_json::from_slice::<ClaudeState>(&b).ok())
+        .and_then(|s| s.oauth_account)
+        .and_then(|a| a.email_address)
+        .filter(|e| !e.is_empty());
+    let identity = spend_identity(email.as_deref(), claude_dir);
+    let dir = state_dir(home).join("spend").join(format!("claude-{}", account_key(&identity)));
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let mut total = None;
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        if let Ok(Some(v)) = read_json(&e.path()) {
+            if let Some(x) = v["days"][&today].as_f64() {
+                *total.get_or_insert(0.0) += x;
+            }
+        }
+    }
+    total
 }
 
 /// Readings kept while the app may not be running, so its share of the
@@ -895,6 +1006,60 @@ mod tests {
         assert_eq!(saved["weekly"]["resets_at"], 4102444800i64);
         assert!(!saved.to_string().contains("token"));
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    fn api_input(session: &str, cost: f64) -> String {
+        format!(r#"{{"session_id":"{session}","model":{{"display_name":"Sonnet"}},"workspace":{{"current_dir":"/x/proj"}},"cost":{{"total_cost_usd":{cost}}}}}"#)
+    }
+
+    fn spend_files(home: &Path, identity: &str) -> Vec<Value> {
+        let dir = home.join(".tknview/spend").join(format!("claude-{}", account_key(identity)));
+        let mut v: Vec<Value> = std::fs::read_dir(dir).map(|d| d.flatten().map(|e| serde_json::from_str(&read(&e.path())).unwrap()).collect()).unwrap_or_default();
+        v.sort_by(|a, b| a["cost"].as_f64().partial_cmp(&b["cost"].as_f64()).unwrap());
+        v
+    }
+
+    #[test]
+    fn pay_per_use_spend_is_added_per_session_and_day() {
+        let home = temp_home();
+        let dir = default_claude_dir(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        // An API key: no login in .claude.json, so the folder names the account.
+        std::fs::write(home.join(".claude.json"), r#"{"numStartups":3}"#).unwrap();
+        let id = spend_identity(None, &dir);
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        statusline(&home, &dir, false, &api_input("s-1", 0.40), false);
+        statusline(&home, &dir, false, &api_input("s-1", 1.00), false);
+        let out = statusline(&home, &dir, false, &api_input("s-2", 0.25), false);
+        assert_eq!(out, "Sonnet | proj | $1.25 today");
+        let files = spend_files(&home, &id);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1]["days"][&today], 1.0);
+        assert_eq!(files[1]["provider"], "claude-api");
+        // A resumed session counts again from zero: all of the new total is new.
+        statusline(&home, &dir, false, &api_input("s-2", 0.10), false);
+        let files = spend_files(&home, &id);
+        let s2 = files.iter().find(|f| f["cost"] == 0.10).unwrap();
+        assert!((s2["days"][&today].as_f64().unwrap() - 0.35).abs() < 1e-9);
+        // Nothing for a session id that could leave the folder.
+        statusline(&home, &dir, false, &api_input("../x", 5.0), false);
+        assert_eq!(spend_files(&home, &id).len(), 2);
+        assert!(!home.join(".tknview/latest").exists(), "no limit readings for a pay-per-use account");
+    }
+
+    #[test]
+    fn a_plan_login_never_records_spend() {
+        let home = temp_home();
+        let dir = default_claude_dir(&home);
+        std::fs::write(home.join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"me@x.test"}}"#).unwrap();
+        statusline(&home, &dir, false, INPUT, false); // a reading with limits
+        statusline(&home, &dir, false, &api_input("s-1", 0.40), false); // then one without
+        assert!(spend_files(&home, "me@x.test").is_empty());
+        // A Console login (no limits ever) is kept under its e-mail.
+        let home2 = temp_home();
+        std::fs::write(home2.join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"dev@x.test"}}"#).unwrap();
+        statusline(&home2, &default_claude_dir(&home2), false, &api_input("s-1", 0.40), false);
+        assert_eq!(spend_files(&home2, "dev@x.test").len(), 1);
     }
 
     #[test]

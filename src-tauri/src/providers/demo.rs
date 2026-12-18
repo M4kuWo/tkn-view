@@ -22,6 +22,7 @@ pub fn test_reading() -> Option<Reading> {
         weekly: Some(Used { used_percent: used / 2.0, resets_at: Some(now + Duration::days(3)) }),
         plan: None,
         free_resets: None,
+        extra: None,
         remote: None,
     })
 }
@@ -51,6 +52,7 @@ pub fn readings() -> Vec<Reading> {
             available: 1,
             expires: vec![start + Duration::days(13)],
         }),
+        extra: None,
         remote: None,
     };
     vec![
@@ -59,4 +61,51 @@ pub fn readings() -> Vec<Reading> {
         r(1, "claude", "demo-two@example.com", w(13.0, 200), w(29.0, 5 * 24 * 60 + 90)),
         r(2, "codex", "demo-codex@example.com", w(56.0, 100), w(83.0, 2 * 24 * 60 + 6 * 60 + 20)),
     ]
+}
+
+/// `npm run demo` only (not test runs): a Claude account past its 5-hour
+/// limit and working on extra usage (no cap), so that card can be looked at
+/// without spending any.
+pub fn extra_reading() -> Reading {
+    let start = started();
+    Reading {
+        provider: "claude".into(),
+        email: "demo-extra@example.com".into(),
+        source: "demo".into(),
+        observed_at: Utc::now() - Duration::seconds(3),
+        session: Some(Used { used_percent: 100.0, resets_at: Some(start + Duration::minutes(70)) }),
+        weekly: Some(Used { used_percent: 64.0, resets_at: Some(start + Duration::days(4)) }),
+        plan: None,
+        free_resets: None,
+        extra: Some(crate::model::Extra {
+            enabled: true,
+            currency: "USD".into(),
+            spent: Some(4.2),
+            limit: None,
+            used_percent: None,
+            limit_reached: false,
+        }),
+        remote: None,
+    }
+}
+
+/// `npm run demo` only (not test runs): a pay-per-use account with six
+/// weeks of made-up spend, so the card can be looked at without a key.
+pub fn spend() -> super::push_files::SpendRecord {
+    let today = chrono::Local::now().date_naive();
+    let days = (0..42)
+        .map(|i| {
+            let d = today - chrono::Duration::days(i);
+            // Weekdays more than weekends, a little different each day.
+            let weekend = matches!(chrono::Datelike::weekday(&d), chrono::Weekday::Sat | chrono::Weekday::Sun);
+            let base = if weekend { 0.6 } else { 3.2 };
+            (d, base + ((i * 37) % 11) as f64 * 0.21)
+        })
+        .collect();
+    super::push_files::SpendRecord {
+        identity: "demo-api@example.com".into(),
+        config_dir: None,
+        days,
+        updated_at: Utc::now() - Duration::minutes(3),
+    }
 }

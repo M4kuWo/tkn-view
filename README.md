@@ -108,6 +108,7 @@ stores.
 |---|---|---|
 | Your limits and stats, encrypted (accounts as opaque ids, never e-mails) | your own relay or shared folder | only if you turn on sync |
 | A check for a newer version | GitHub (this repo's releases) | a minute after start, then every 6 hours |
+| Your bug report or idea: your text, a name or e-mail only if you type one, and the technical details shown in the form if you leave them ticked | the maintainer's inbox (a hash of your IP address is kept a day, for the rate limits) | only when you press Send |
 | Nothing else | | |
 
 TKN View never reads a login or token, never calls a provider's usage

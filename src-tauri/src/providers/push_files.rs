@@ -39,12 +39,59 @@ pub fn read_all() -> Vec<(Reading, Option<PathBuf>)> {
                 weekly: used(&v["weekly"]),
                 plan: None,
                 free_resets: None,
+                extra: None,
                 remote: None,
             };
             let dir = v["config_dir"].as_str().map(PathBuf::from);
             Some((reading, dir))
         })
         .collect()
+}
+
+/// What one pay-per-use account spent, per local day, summed over its
+/// sessions (`hooks::record_spend`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpendRecord {
+    /// The Console login's e-mail, or the config folder (local only).
+    pub identity: String,
+    pub config_dir: Option<PathBuf>,
+    pub days: std::collections::BTreeMap<chrono::NaiveDate, f64>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Every pay-per-use account the hook has seen.
+pub fn read_spend() -> Vec<SpendRecord> {
+    state_dir().map(|d| read_spend_in(&d.join("spend"))).unwrap_or_default()
+}
+
+pub fn read_spend_in(dir: &std::path::Path) -> Vec<SpendRecord> {
+    let Ok(accounts) = std::fs::read_dir(dir) else { return vec![] };
+    let mut out = vec![];
+    for acc in accounts.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("claude-")) {
+        let Ok(sessions) = std::fs::read_dir(acc.path()) else { continue };
+        let mut rec: Option<SpendRecord> = None;
+        for f in sessions.flatten() {
+            let Some(v) = std::fs::read_to_string(f.path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
+            let (Some(identity), Some(at)) = (v["account"].as_str(), unix(&v["updated_at"])) else { continue };
+            if v["provider"] != "claude-api" {
+                continue;
+            }
+            let r = rec.get_or_insert_with(|| SpendRecord {
+                identity: identity.to_string(),
+                config_dir: v["config_dir"].as_str().map(PathBuf::from),
+                days: Default::default(),
+                updated_at: at,
+            });
+            r.updated_at = r.updated_at.max(at);
+            for (day, amount) in v["days"].as_object().into_iter().flatten() {
+                if let (Ok(d), Some(x)) = (chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d"), amount.as_f64().filter(|x| x.is_finite() && *x > 0.0)) {
+                    *r.days.entry(d).or_insert(0.0) += x;
+                }
+            }
+        }
+        out.extend(rec);
+    }
+    out
 }
 
 /// Claude readings the hook kept over time (`hooks::append_history`), from
@@ -97,6 +144,7 @@ fn history_in(dir: &std::path::Path, days: i64, seen: &mut Vec<(PathBuf, std::ti
                 weekly: used(&v["weekly"]),
                 plan: None,
                 free_resets: None,
+                extra: None,
                 remote: None,
             });
         }
@@ -162,5 +210,27 @@ mod tests {
         let lines = std::fs::read_to_string(&file).unwrap().lines().count();
         assert!(lines > 2900 && lines < 3100, "{lines}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spend_is_summed_over_sessions_per_day() {
+        let dir = std::env::temp_dir().join(format!("tknview-spend-{}", std::process::id()));
+        let acc = dir.join("claude-abc");
+        std::fs::create_dir_all(&acc).unwrap();
+        let file = |name: &str, days: &str, at: i64| {
+            std::fs::write(acc.join(name), format!(r#"{{"v":1,"provider":"claude-api","account":"C:\\Users\\x\\.claude","config_dir":"C:\\Users\\x\\.claude","cost":1,"days":{days},"updated_at":{at}}}"#)).unwrap();
+        };
+        file("s1.json", r#"{"2026-12-17":1.5,"2026-12-18":0.5}"#, 100);
+        file("s2.json", r#"{"2026-12-18":0.25,"bad":3,"2026-12-16":-1}"#, 200);
+        std::fs::write(acc.join("broken.json"), "{").unwrap();
+        let got = read_spend_in(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(got.len(), 1);
+        let d = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        assert_eq!(got[0].days.get(&d("2026-12-18")), Some(&0.75));
+        assert_eq!(got[0].days.get(&d("2026-12-17")), Some(&1.5));
+        assert_eq!(got[0].days.len(), 2);
+        assert_eq!(got[0].updated_at.timestamp(), 200);
+        assert_eq!(got[0].identity, r"C:\Users\x\.claude");
     }
 }

@@ -8,6 +8,17 @@
 }
 .titlebar .who-title svg { width: 18px; height: 18px; display: block; }
 
+/* One window size for every tab (stats.js sets it): the panel fills the
+   window and scrolls inside it. The scrollbar's room is always kept, so the
+   content is the same width whether a tab scrolls or not, and nothing ever
+   scrolls sideways. */
+.panel.stats {
+  height: 100vh; max-height: none;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  padding-right: 0; /* the kept scrollbar room stands in for the right padding */
+}
+
 /* Range switch: one pill per range */
 .seg {
   display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;

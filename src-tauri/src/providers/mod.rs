@@ -61,6 +61,9 @@ pub struct Reading {
     pub plan: Option<String>,
     /// Free resets the account has banked (Codex).
     pub free_resets: Option<crate::model::FreeResets>,
+    /// Claude's extra usage, on or off, when the source says (the usage
+    /// cache; the status line doesn't).
+    pub extra: Option<crate::model::Extra>,
     /// Set for readings from other computers: they carry only the opaque
     /// id and label, never the e-mail (`email` is then empty).
     pub remote: Option<Remote>,
@@ -99,6 +102,8 @@ pub struct Store {
     /// Which account each `.claude.json` last gave, so its reading goes
     /// when the folder is no longer read.
     claude_cache_owner: HashMap<PathBuf, String>,
+    /// Pay-per-use accounts' spend per day, by account id.
+    spend: HashMap<String, push_files::SpendRecord>,
     codex: CodexSchedule,
 }
 
@@ -162,8 +167,34 @@ impl Store {
         v
     }
 
+    /// A pay-per-use account: its spend, plus a reading without windows so
+    /// the account is found and added like any other.
+    pub fn put_spend(&mut self, rec: push_files::SpendRecord, source: &str) {
+        let r = Reading {
+            provider: "claude-api".into(),
+            email: rec.identity.clone(),
+            source: source.into(),
+            observed_at: rec.updated_at,
+            session: None,
+            weekly: None,
+            plan: None,
+            free_resets: None,
+            extra: None,
+            remote: None,
+        };
+        self.spend.insert(r.account_id(), rec);
+        self.put(r);
+    }
+
+    pub fn spend_of(&self, id: &str) -> Option<&push_files::SpendRecord> {
+        self.spend.get(id)
+    }
+
     /// Cheap local sources: run on every tick.
     pub fn read_local(&mut self, cfg: &Config) {
+        for rec in push_files::read_spend() {
+            self.put_spend(rec, "statusline");
+        }
         let pushed = push_files::read_all();
         let mut dirs: Vec<PathBuf> = cfg.claude_config_dirs.iter().map(PathBuf::from).collect();
         for (r, dir) in pushed {
@@ -364,12 +395,18 @@ pub fn shareable(cfg: &Config, store: &Store) -> Vec<relay::SharedAccount> {
                 provider: acc.provider.clone(),
                 plan: rs.iter().find_map(|r| r.plan.clone()),
                 free_resets: newest_free_resets(&rs),
+                extra: newest_extra(&rs),
                 observed_at: observed_at.timestamp(),
                 session: s.map(|(_, u)| relay::SharedWindow::from(&u)),
                 weekly: w.map(|(_, u)| relay::SharedWindow::from(&u)),
             })
         })
         .collect()
+}
+
+/// The newest reading's extra usage that says anything about it (on or off).
+fn newest_extra(readings: &[&Reading]) -> Option<crate::model::Extra> {
+    readings.iter().filter(|r| r.extra.is_some()).max_by_key(|r| r.observed_at).and_then(|r| r.extra.clone())
 }
 
 /// The newest reading's free resets that says anything about them.
@@ -405,7 +442,14 @@ pub fn build_snapshot(cfg: &Config, store: &Store) -> Snapshot {
         .accounts
         .iter()
         .filter(|a| !a.hidden)
-        .map(|acc| present(acc, &all.iter().copied().filter(|r| r.account_id() == acc.id).collect::<Vec<_>>(), now))
+        .map(|acc| {
+            let mut out = present(acc, &all.iter().copied().filter(|r| r.account_id() == acc.id).collect::<Vec<_>>(), now);
+            if acc.provider == "claude-api" {
+                let source = all.iter().find(|r| r.account_id() == acc.id).map(|r| r.source.as_str()).unwrap_or("statusline");
+                spend_card(&mut out, store.spend_of(&acc.id), cfg.spend_limits.get(&acc.id).copied(), chrono::Local::now(), source);
+            }
+            out
+        })
         .collect();
     Snapshot {
         updated_at: Some(now),
@@ -416,6 +460,43 @@ pub fn build_snapshot(cfg: &Config, store: &Store) -> Snapshot {
         device_name: Some(cfg.device_name.trim().to_string()).filter(|n| !n.is_empty()),
         paused: None,
     }
+}
+
+/// A pay-per-use card: money spent today and this month (local calendar),
+/// the last 14 days, and the user's limit if set.
+pub fn spend_card(out: &mut AccountUsage, rec: Option<&push_files::SpendRecord>, limit: Option<f64>, now: chrono::DateTime<chrono::Local>, source: &str) {
+    use chrono::{Datelike, Duration as D, NaiveDate, TimeZone};
+    let Some(rec) = rec else {
+        out.status = Status::Setup;
+        out.message = Some("Waiting for the first reply in Claude Code".into());
+        return;
+    };
+    let today = now.date_naive();
+    let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+    let next_month = if today.month() == 12 { NaiveDate::from_ymd_opt(today.year() + 1, 1, 1) } else { NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1) }.unwrap();
+    let last_month_start = if today.month() == 1 { NaiveDate::from_ymd_opt(today.year() - 1, 12, 1) } else { NaiveDate::from_ymd_opt(today.year(), today.month() - 1, 1) }.unwrap();
+    let sum = |from: NaiveDate, to: NaiveDate| rec.days.range(from..to).map(|(_, x)| x).sum::<f64>();
+    let last_month = sum(last_month_start, month_start);
+    let local_midnight = |d: NaiveDate| {
+        chrono::Local.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).earliest().map(|t| t.with_timezone(&Utc)).unwrap_or_else(|| Utc::now())
+    };
+    out.status = Status::Ok;
+    out.message = None;
+    out.warning = None;
+    out.session = None;
+    out.weekly = None;
+    out.data_at = Some(rec.updated_at);
+    out.source = Some(source.into());
+    out.spend = Some(crate::model::Spend {
+        currency: "USD".into(),
+        today: rec.days.get(&today).copied().unwrap_or(0.0),
+        month: sum(month_start, next_month),
+        last_month: (last_month > 0.0).then_some(last_month),
+        days: (0..14).rev().map(|i| rec.days.get(&(today - D::days(i))).copied().unwrap_or(0.0)).collect(),
+        monthly_limit: limit.filter(|l| l.is_finite() && *l > 0.0),
+        day_resets_at: local_midnight(today + D::days(1)),
+        month_resets_at: local_midnight(next_month),
+    });
 }
 
 fn present(acc: &Account, readings: &[&Reading], now: DateTime<Utc>) -> AccountUsage {
@@ -433,6 +514,8 @@ fn present(acc: &Account, readings: &[&Reading], now: DateTime<Utc>) -> AccountU
         session: None,
         weekly: None,
         free_resets: newest_free_resets(readings),
+        spend: None,
+        extra: newest_extra(readings).filter(|x| x.enabled),
     };
     let session = newest_window(readings, |r| r.session.as_ref());
     let weekly = newest_window(readings, |r| r.weekly.as_ref());
@@ -480,8 +563,60 @@ mod tests {
             weekly: None,
             plan: None,
             free_resets: None,
+            extra: None,
             remote: None,
         }
+    }
+
+    #[test]
+    fn spend_card_counts_today_the_month_and_last_month() {
+        use chrono::TimeZone;
+        let d = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let rec = push_files::SpendRecord {
+            identity: "C:/x/.claude".into(),
+            config_dir: None,
+            days: [("2026-11-30", 4.0), ("2026-12-01", 1.0), ("2026-12-17", 2.0), ("2026-12-18", 0.5), ("2027-01-01", 9.0)]
+                .into_iter()
+                .map(|(k, v)| (d(k), v))
+                .collect(),
+            updated_at: Utc::now(),
+        };
+        let now = chrono::Local.with_ymd_and_hms(2026, 12, 18, 15, 0, 0).unwrap();
+        let mut out = AccountUsage {
+            id: "x".into(), label: "Claude API".into(), provider: "claude-api".into(), status: Status::Setup,
+            message: Some("x".into()), warning: None, data_at: None, source: None, device: None, plan: None,
+            session: None, weekly: None, free_resets: None, spend: None, extra: None,
+        };
+        spend_card(&mut out, Some(&rec), Some(50.0), now, "statusline");
+        let s = out.spend.clone().unwrap();
+        assert!(matches!(out.status, Status::Ok) && out.message.is_none());
+        assert_eq!((s.today, s.month, s.last_month), (0.5, 3.5, Some(4.0)));
+        assert_eq!(s.days.len(), 14);
+        assert_eq!((s.days[13], s.days[12], s.days[0]), (0.5, 2.0, 0.0));
+        assert_eq!(s.monthly_limit, Some(50.0));
+        assert_eq!(s.month_resets_at, chrono::Local.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap().with_timezone(&Utc));
+        assert_eq!(s.day_resets_at, chrono::Local.with_ymd_and_hms(2026, 12, 19, 0, 0, 0).unwrap().with_timezone(&Utc));
+        // No spend file yet: waiting, like any new account.
+        let mut empty = out.clone();
+        empty.spend = None;
+        spend_card(&mut empty, None, None, now, "statusline");
+        assert!(matches!(empty.status, Status::Setup) && empty.spend.is_none());
+    }
+
+    #[test]
+    fn a_pay_per_use_account_is_found_by_its_spend_and_never_shared() {
+        let mut store = Store::default();
+        store.put_spend(
+            push_files::SpendRecord { identity: "C:/x/.claude".into(), config_dir: None, days: Default::default(), updated_at: Utc::now() },
+            "statusline",
+        );
+        let mut cfg = Config::default();
+        let found = new_accounts(&cfg, &store);
+        adopt(&mut cfg, found);
+        assert_eq!(cfg.accounts.len(), 1);
+        assert_eq!((cfg.accounts[0].provider.as_str(), cfg.accounts[0].label.as_str()), ("claude-api", "Claude API"));
+        assert!(shareable(&cfg, &store).is_empty(), "spend stays on this computer");
+        assert!(build_snapshot(&cfg, &store).accounts[0].spend.is_some());
     }
 
     #[test]
@@ -656,6 +791,28 @@ mod tests {
             source: String::new(),
         }];
         cfg
+    }
+
+    fn extra_on(spent: f64) -> crate::model::Extra {
+        crate::model::Extra { enabled: true, currency: "USD".into(), spent: Some(spent), limit: None, used_percent: None, limit_reached: false }
+    }
+
+    #[test]
+    fn extra_usage_reaches_the_card_and_the_other_computers_only_while_on() {
+        let cfg = cfg_with("a@x.test");
+        let mut s = Store::default();
+        let mut cache = reading("a@x.test", "usage-cache", 30, 100.0);
+        cache.extra = Some(extra_on(4.2));
+        s.put(cache);
+        s.put(reading("a@x.test", "statusline", 1, 100.0)); // the status line says nothing about it
+        assert_eq!(build_snapshot(&cfg, &s).accounts[0].extra, Some(extra_on(4.2)));
+        assert_eq!(shareable(&cfg, &s)[0].extra, Some(extra_on(4.2)));
+        // A newer reading saying "off" wins over an older "on", from any source.
+        let mut off = reading("a@x.test", "test", 0, 100.0);
+        off.extra = Some(crate::model::Extra { enabled: false, ..extra_on(0.0) });
+        s.put(off);
+        assert_eq!(build_snapshot(&cfg, &s).accounts[0].extra, None);
+        assert_eq!(shareable(&cfg, &s)[0].extra.as_ref().map(|x| x.enabled), Some(false));
     }
 
     #[test]
