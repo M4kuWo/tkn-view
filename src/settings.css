@@ -83,6 +83,19 @@ input.alias:hover { border-color: #353a45; }
 input.wide { font-size: 13px; font-weight: 600; background: #0d0f13; border-color: #353a45; padding: 5px 8px; }
 input:not([type]):focus, input.alias:focus { background: #0d0f13; border-color: #5d6472; }
 
+/* Drop-downs look like the dark text fields (the system one is white) */
+select {
+  appearance: none; -webkit-appearance: none;
+  font: inherit; font-size: 13px; font-weight: 600; color: var(--text);
+  background: #0d0f13 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239aa1ad' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 10px center;
+  border: 1px solid #353a45; border-radius: 7px;
+  padding: 5px 28px 5px 8px; outline: none; cursor: pointer; color-scheme: dark;
+}
+select.wide { width: 100%; }
+select:hover { border-color: #5d6472; }
+select:focus-visible { border-color: #5d6472; }
+select option { background: #0d0f13; color: var(--text); }
+
 /* Checkboxes in the cards' green */
 .check {
   display: flex; align-items: center; gap: 9px; cursor: pointer;
@@ -137,6 +150,14 @@ input:not([type]):focus, input.alias:focus { background: #0d0f13; border-color: 
 .add input { font-size: 12.5px; font-weight: 600; background: #0d0f13; border-color: #353a45; }
 
 /* Sync: choose a way, set it up, join, pair */
+.seg { display: flex; gap: 6px; }
+.seg button {
+  flex: 1; font: inherit; font-size: 12.5px; font-weight: 600; color: var(--muted);
+  background: #252932; border: 0; border-radius: 8px; padding: 6px 0; cursor: pointer;
+}
+.seg button:hover { color: var(--text); }
+.seg button.on { color: var(--bg); background: var(--extra); }
+.seg button:focus-visible { outline: 2px solid #5d6472; outline-offset: 2px; }
 .field-label { display: block; color: var(--muted); font-size: 11px; font-weight: 700; margin: 10px 0 5px; }
 .sync-prefs { margin-top: 12px; padding-top: 2px; border-top: 1px solid #262a32; }
 .sync-off { margin: 0 0 10px; font-size: 12.5px; line-height: 1.45; color: var(--text); }

@@ -73,7 +73,7 @@ pub type Row = (i64, usize, usize, usize, usize, usize, u64, f64, u64, [u64; 6])
 
 impl Default for Message {
     fn default() -> Self {
-        Message { v: 0, device: String::new(), name: String::new(), from: 0, rev: 0, accounts: vec![], projects: vec![], sessions: vec![], models: vec![], efforts: vec![], rows: vec![], readings: vec![], titles: vec![] }
+        Message { v: 0, device: String::new(), name: String::new(), from: 0, rev: 0, accounts: vec![], projects: vec![], sessions: vec![], models: vec![], efforts: vec![], rows: vec![], readings: vec![], raised: vec![], titles: vec![] }
     }
 }
 
@@ -103,6 +103,11 @@ pub struct Message {
     /// every computer works out the same shares (an older sender: none).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub readings: Vec<ReadingRow>,
+    /// (index in `readings`, unix time): readings that come after their
+    /// limit grew inside the window then (`Observation::raised_at`). An
+    /// older sender: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raised: Vec<(usize, i64)>,
     /// (index in `sessions`, title): the titles of these sessions, when the
     /// sender shares them. A session listed without one has none (any title
     /// sent earlier is dropped). An older sender: none.
@@ -228,6 +233,7 @@ fn build(stats: &Stats, history: &History, o: &Out, from: DateTime<Utc>) -> Mess
         ));
     }
     let mut readings = vec![];
+    let mut raised = vec![];
     for r in &history.observations {
         if r.at < from || r.at > latest || r.account.is_empty() || !OWN_SOURCES.contains(&r.source.as_str()) || !o.shared.contains(&r.account) {
             continue;
@@ -249,10 +255,14 @@ fn build(stats: &Stats, history: &History, o: &Out, from: DateTime<Utc>) -> Mess
         // get the whole message refused.)
         let probe = [(r.provider.clone(), r.account.clone())];
         if reading_ok(&row, &probe, from.timestamp(), latest.timestamp() + 86400) {
+            if let Some(t) = r.raised_at {
+                raised.push((readings.len(), t.timestamp()));
+            }
             readings.push((row.0, accounts.of(probe[0].clone()), row.2, row.3, row.4, row.5, row.6));
         }
     }
     readings.truncate(MAX_READINGS);
+    raised.retain(|(i, _)| *i < readings.len());
     // Only titles the others will take (one bad title must not get the
     // whole message refused).
     let titles = if o.titles {
@@ -276,6 +286,7 @@ fn build(stats: &Stats, history: &History, o: &Out, from: DateTime<Utc>) -> Mess
         efforts: efforts.list,
         rows,
         readings,
+        raised,
         titles,
     }
 }
@@ -474,8 +485,11 @@ pub fn apply(stats: &mut Stats, history: &mut History, remote: &mut Remote, m: &
     // replace what it said before (a newer message can correct one).
     let mark = format!("@{}", m.device);
     history.observations.retain(|o| !(o.source.ends_with(&mark) && o.at >= from));
-    for r in &m.readings {
+    let raised: std::collections::HashMap<usize, i64> = m.raised.iter().copied().collect();
+    for (i, r) in m.readings.iter().enumerate() {
         let (Some(at), Some(resets)) = (DateTime::from_timestamp(r.0, 0), DateTime::from_timestamp(r.4, 0)) else { continue };
+        // A raise inside this reading's own window, not after it.
+        let raised_at = raised.get(&i).and_then(|t| DateTime::from_timestamp(*t, 0)).filter(|t| *t <= at && *t >= resets - Duration::days(7));
         let (provider, account) = &m.accounts[r.1];
         history.add(Observation {
             provider: provider.clone(),
@@ -487,6 +501,7 @@ pub fn apply(stats: &mut Stats, history: &mut History, remote: &mut Remote, m: &
             source: format!("{}@{}", r.5, m.device),
             session: String::new(),
             plan: Some(r.6.clone()).filter(|p| !p.is_empty()),
+            raised_at,
         });
     }
     // Its sessions' titles: the message says them all for its sessions.
@@ -617,7 +632,35 @@ mod tests {
             source: source.into(),
             session: String::new(),
             plan: None,
+            raised_at: None,
         });
+    }
+
+    #[test]
+    fn a_raised_limit_travels_with_the_readings() {
+        let now = t("2026-12-13T12:00:00Z");
+        let pc = Stats::default();
+        let mut pc_h = History::default();
+        obs(&mut pc_h, "2026-12-13T10:00:00Z", "acc", 90.0, "statusline");
+        obs(&mut pc_h, "2026-12-13T10:15:00Z", "acc", 20.0, "statusline");
+        pc_h.observations[1].raised_at = Some(t("2026-12-13T10:15:00Z"));
+        let m = outgoing(&pc, &pc_h, &Out { me: "pc", name: "", shared: &shared(&["acc"]), tag_key: &K, hide: false, titles: false, now });
+        assert_eq!(m.raised, vec![(1, t("2026-12-13T10:15:00Z").timestamp())]);
+        let mut mac = Stats::default();
+        let mut mac_h = History::default();
+        assert!(apply(&mut mac, &mut mac_h, &mut Remote::default(), &m, "mac", None, now));
+        let got: Vec<(f64, Option<DateTime<Utc>>)> = mac_h.observations.iter().map(|o| (o.used_percent, o.raised_at)).collect();
+        assert_eq!(got, vec![(90.0, None), (20.0, Some(t("2026-12-13T10:15:00Z")))]);
+        // A raise after its own reading, or a message from an older
+        // computer (no "raised"), adds none.
+        let mut odd = m.clone();
+        odd.raised = vec![(0, t("2026-12-13T11:00:00Z").timestamp())];
+        odd.rev += 1;
+        let mut h2 = History::default();
+        apply(&mut Stats::default(), &mut h2, &mut Remote::default(), &odd, "mac", None, now);
+        assert!(h2.observations.iter().all(|o| o.raised_at.is_none()));
+        let old: Message = serde_json::from_str(&serde_json::to_string(&Message { raised: vec![], ..m.clone() }).unwrap()).unwrap();
+        assert!(old.raised.is_empty());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! inside its own test folder.
 
 use crate::stats::engine::{self, Engine};
+use crate::stats::report::{self, Report};
 use crate::stats::view::{Measure, Query, Range, View};
 use crate::{config_dir, hook_targets, show_window, test_config_dir, AppState};
 use crate::stats::limits::{Observation, Window};
@@ -30,6 +31,15 @@ pub struct StatsApp {
     /// The account the window shows (the card last clicked).
     target: Mutex<Option<String>>,
     sample: bool,
+    /// The report being drawn for a PDF, and who waits for it to be drawn.
+    pdf: Mutex<Option<PendingPdf>>,
+    /// The last file exported (the only one "Show in folder" opens).
+    exported: Mutex<Option<std::path::PathBuf>>,
+}
+
+struct PendingPdf {
+    report: Report,
+    drawn: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Open the store and start scanning. Called once from setup.
@@ -40,7 +50,7 @@ pub fn start(app: &AppHandle) {
     // Sample data without a test folder: never read the real logs.
     let sample = cfg.demo && test_config_dir().is_none();
     let engine = if sample { Engine::sample(path, &cfg.device_id, Utc::now()) } else { Engine::open(path) };
-    app.manage(StatsApp { engine, sync_note: Mutex::new(None), redraw_after_scan: Default::default(), target: Mutex::new(None), sample });
+    app.manage(StatsApp { engine, sync_note: Mutex::new(None), redraw_after_scan: Default::default(), target: Mutex::new(None), sample, pdf: Mutex::new(None), exported: Mutex::new(None) });
     if sample {
         return;
     }
@@ -279,6 +289,9 @@ pub struct AccountInfo {
 #[derive(serde::Serialize)]
 pub struct StatsReply {
     account: Option<AccountInfo>,
+    /// Every account with stats, in the cards' order (to switch to, or to
+    /// put in a report).
+    accounts: Vec<AccountInfo>,
     view: Option<View>,
     /// None until the first scan of the logs has finished.
     scanned_at: Option<DateTime<Utc>>,
@@ -336,10 +349,26 @@ pub fn record(app: &AppHandle, store: &crate::providers::Store) {
                 source: if r.remote.is_some() { format!("{}{}", r.source, crate::stats::sync::REMOTE) } else { r.source.clone() },
                 session: String::new(),
                 plan: r.plan.clone(),
+                raised_at: u.raised_at,
             });
         }
     }
     sa.engine.record(out);
+}
+
+/// Hand the cards what Stats learned about each Claude account with extra
+/// usage on, to show its money as a share of the week or as tokens.
+pub fn estimates(app: &AppHandle, store: &mut crate::providers::Store) {
+    let Some(sa) = app.try_state::<StatsApp>() else { return };
+    let now = Utc::now();
+    let mut out = HashMap::new();
+    let ids: std::collections::BTreeSet<String> =
+        store.all().into_iter().filter(|r| r.provider == "claude" && r.extra.as_ref().is_some_and(|x| x.enabled)).map(|r| r.account_id()).collect();
+    for id in ids {
+        let (week, tokens) = sa.engine.estimates("claude", &id, now);
+        out.insert(id, crate::providers::Estimates { week_points_per_dollar: week, tokens_per_dollar: tokens });
+    }
+    store.set_estimates(out);
 }
 
 #[tauri::command]
@@ -359,17 +388,12 @@ pub fn get_stats(
     let card = target.and_then(|id| state.snapshot.lock().unwrap().accounts.iter().find(|a| a.id == id).cloned());
     let scanned_at = *sa.engine.scanned_at.lock().unwrap();
     let problem = sa.engine.problem.lock().unwrap().clone();
+    let accounts = stats_accounts(&state);
     let Some(card) = card else {
-        return Ok(StatsReply { account: None, view: None, scanned_at, problem, sync_note: None, notices: vec![], sample: sa.sample });
+        return Ok(StatsReply { account: None, accounts, view: None, scanned_at, problem, sync_note: None, notices: vec![], sample: sa.sample });
     };
     // The names the other computers gave themselves, then this one's own.
-    let mut names: HashMap<String, String> = sa.engine.computer_names().into_iter().collect();
-    if !cfg.device_name.trim().is_empty() {
-        names.insert(cfg.device_id.clone(), cfg.device_name.trim().to_string());
-    }
-    if sa.sample {
-        names.insert(crate::stats::demo::OTHER_COMPUTER.into(), "Work MacBook".into());
-    }
+    let names = computer_names(&sa, &cfg);
     let now = Utc::now();
     let q = Query {
         provider: &card.provider,
@@ -383,6 +407,7 @@ pub fn get_stats(
         offset: *Local::now().offset(),
         me: &cfg.device_id,
         computer_names: &names,
+        only: None,
     };
     let view = sa.engine.view(&q);
     let sync_note = sa.sync_note.lock().unwrap().clone();
@@ -390,6 +415,7 @@ pub fn get_stats(
     let notices = if sa.sample { vec![] } else { sa.engine.notices(&card.provider, &card.id, &cfg.device_id, now) };
     Ok(StatsReply {
         account: Some(AccountInfo { id: card.id.clone(), label: card.label.clone(), provider: card.provider.clone() }),
+        accounts,
         view: Some(view),
         scanned_at,
         problem,
@@ -397,6 +423,211 @@ pub fn get_stats(
         notices,
         sample: sa.sample,
     })
+}
+
+/// The names the other computers gave themselves, then this one's own.
+fn computer_names(sa: &StatsApp, cfg: &crate::config::Config) -> HashMap<String, String> {
+    let mut names: HashMap<String, String> = sa.engine.computer_names().into_iter().collect();
+    if !cfg.device_name.trim().is_empty() {
+        names.insert(cfg.device_id.clone(), cfg.device_name.trim().to_string());
+    }
+    if sa.sample {
+        names.insert(crate::stats::demo::OTHER_COMPUTER.into(), "Work MacBook".into());
+    }
+    names
+}
+
+/// The accounts Stats has numbers for: the cards of the coding tools.
+fn stats_accounts(state: &AppState) -> Vec<AccountInfo> {
+    state
+        .snapshot
+        .lock()
+        .unwrap()
+        .accounts
+        .iter()
+        .filter(|a| a.provider == "claude" || a.provider == "codex")
+        .map(|a| AccountInfo { id: a.id.clone(), label: a.label.clone(), provider: a.provider.clone() })
+        .collect()
+}
+
+// ------------------------------------------------------------ export a report
+
+/// The days asked for, as times: the start of the first to the end of the
+/// last (local days, both included).
+fn report_days(from: &str, to: &str) -> Result<(DateTime<Utc>, DateTime<Utc>), String> {
+    let Range::Custom(a, b) = parse_range("custom", Some(from), Some(to))? else { unreachable!() };
+    if b - a > chrono::Duration::days(3700) {
+        return Err("Choose at most ten years".into());
+    }
+    Ok((a, b))
+}
+
+/// Runs `f` with the chosen accounts (as on their cards, in the cards'
+/// order) and the dates.
+fn with_report_context<T>(app: &AppHandle, ids: &[String], from: &str, to: &str, f: impl FnOnce(&StatsApp, &[report::Account], &report::Context) -> T) -> Result<T, String> {
+    let (start, end) = report_days(from, to)?;
+    let sa = app.state::<StatsApp>();
+    let state = app.state::<AppState>();
+    let cfg = state.config.lock().unwrap().clone();
+    let cards: Vec<crate::model::AccountUsage> =
+        state.snapshot.lock().unwrap().accounts.iter().filter(|a| (a.provider == "claude" || a.provider == "codex") && ids.contains(&a.id)).cloned().collect();
+    if cards.is_empty() {
+        return Err("Choose at least one account".into());
+    }
+    let accounts: Vec<report::Account> = cards
+        .iter()
+        .map(|c| report::Account {
+            id: &c.id,
+            label: &c.label,
+            provider: &c.provider,
+            session_resets: c.session.as_ref().and_then(|w| w.resets_at),
+            weekly_resets: c.weekly.as_ref().and_then(|w| w.resets_at),
+            extra: c.extra.as_ref(),
+        })
+        .collect();
+    let names = computer_names(&sa, &cfg);
+    let ctx = report::Context { from: start, to: end, from_day: from, to_day: to, now: Utc::now(), offset: *Local::now().offset(), me: &cfg.device_id, computer_names: &names };
+    Ok(f(&sa, &accounts, &ctx))
+}
+
+fn from_stats(window: &tauri::Window) -> Result<(), String> {
+    if window.label() == "stats" { Ok(()) } else { Err("Only the Stats window can do this".into()) }
+}
+
+/// What the export screen offers for these accounts and dates.
+#[tauri::command]
+pub fn report_outline(app: AppHandle, window: tauri::Window, accounts: Vec<String>, from: String, to: String) -> Result<report::Outline, String> {
+    from_stats(&window)?;
+    with_report_context(&app, &accounts, &from, &to, |sa, accounts, ctx| sa.engine.outline(accounts, ctx))
+}
+
+#[derive(serde::Serialize)]
+pub struct Exported {
+    /// The file's name, to show.
+    name: String,
+    /// The system's print window was opened instead (its PDF menu saves it).
+    print_window: bool,
+}
+
+/// Where the report goes: the system's save window (None: cancelled). A test
+/// run can't click through it: the file goes into TKN_TEST_SAVE_DIR instead,
+/// a folder inside the temp folder.
+async fn save_path(app: &AppHandle, window: &tauri::Window, name: &str, format: report::Format) -> Result<Option<std::path::PathBuf>, String> {
+    if crate::config::test_dir().is_some() {
+        let Some(dir) = std::env::var_os("TKN_TEST_SAVE_DIR").map(std::path::PathBuf::from) else { return Ok(None) };
+        if !dir.starts_with(std::env::temp_dir()) {
+            return Err("Test runs only save inside the temp folder".into());
+        }
+        return Ok(Some(dir.join(name)));
+    }
+    use tauri_plugin_dialog::DialogExt;
+    let (kind, ext) = match format {
+        report::Format::Pdf => ("PDF", "pdf"),
+        report::Format::Xlsx => ("Excel workbook", "xlsx"),
+        report::Format::Csv => ("CSV", "csv"),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().set_title("Save the report").set_file_name(name).add_filter(kind, &[ext]).set_parent(window).save_file(move |f| {
+        let _ = tx.send(f.and_then(|p| p.into_path().ok()));
+    });
+    Ok(rx.await.ok().flatten())
+}
+
+/// Make the report and save it where the user chooses. None: the save
+/// window was cancelled.
+#[tauri::command]
+pub async fn export_report(app: AppHandle, window: tauri::Window, request: report::Request) -> Result<Option<Exported>, String> {
+    from_stats(&window)?;
+    request.check()?;
+    let made = with_report_context(&app, &request.accounts, &request.from, &request.to, |sa, accounts, ctx| {
+        let labels: Vec<&str> = accounts.iter().map(|a| a.label).collect();
+        let name = report::file_name(crate::flavor::NAME, &labels, &request.from, &request.to, request.format);
+        (sa.engine.report(&request, accounts, ctx, sa.sample), name, ctx.offset)
+    })?;
+    let (report, name, offset) = made;
+    let Some(path) = save_path(&app, &window, &name, request.format).await? else { return Ok(None) };
+    let shown = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(name);
+    let write = |bytes: &[u8]| std::fs::write(&path, bytes).map_err(|e| format!("Couldn't save the report: {e}"));
+    let mut print_window = false;
+    match request.format {
+        // (With a byte order mark: spreadsheets then read the names right.)
+        report::Format::Csv => write(format!("\u{feff}{}", crate::stats::report_files::csv(&report)).as_bytes())?,
+        report::Format::Xlsx => write(&crate::stats::report_files::xlsx(&report, offset)?)?,
+        report::Format::Pdf => {
+            draw_pdf(&app, report, &path).await?;
+            print_window = !crate::pdf::DIRECT;
+        }
+    }
+    if !print_window {
+        *app.state::<StatsApp>().exported.lock().unwrap() = Some(path);
+    }
+    Ok(Some(Exported { name: shown, print_window }))
+}
+
+const REPORT_WINDOW: &str = "report";
+
+/// Draw the report in its own (hidden) window and print it to the file.
+async fn draw_pdf(app: &AppHandle, report: Report, path: &std::path::Path) -> Result<(), String> {
+    let sa = app.state::<StatsApp>();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *sa.pdf.lock().unwrap() = Some(PendingPdf { report, drawn: Some(tx) });
+    if let Some(old) = app.get_webview_window(REPORT_WINDOW) {
+        let _ = old.destroy();
+    }
+    let window = tauri::WebviewWindowBuilder::new(app, REPORT_WINDOW, tauri::WebviewUrl::App("report.html".into()))
+        .title(format!("{} report", crate::flavor::NAME))
+        .inner_size(820.0, 900.0)
+        .center()
+        .visible(false)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let result = match tokio::time::timeout(Duration::from_secs(30), rx).await {
+        Ok(Ok(())) => crate::pdf::save(&window, path).await,
+        _ => Err("The report page didn't load".into()),
+    };
+    // (On macOS the window stays: the print window is on it.)
+    if crate::pdf::DIRECT || result.is_err() {
+        let _ = window.destroy();
+    }
+    *sa.pdf.lock().unwrap() = None;
+    result
+}
+
+/// The report the report window draws.
+#[tauri::command]
+pub fn report_data(app: AppHandle, window: tauri::Window) -> Result<Report, String> {
+    if window.label() != REPORT_WINDOW {
+        return Err("Only the report window can do this".into());
+    }
+    app.state::<StatsApp>().pdf.lock().unwrap().as_ref().map(|p| p.report.clone()).ok_or_else(|| "No report is being made".into())
+}
+
+/// The report window has drawn it: print it now.
+#[tauri::command]
+pub fn report_drawn(app: AppHandle, window: tauri::Window) -> Result<(), String> {
+    if window.label() != REPORT_WINDOW {
+        return Err("Only the report window can do this".into());
+    }
+    if let Some(tx) = app.state::<StatsApp>().pdf.lock().unwrap().as_mut().and_then(|p| p.drawn.take()) {
+        let _ = tx.send(());
+    }
+    Ok(())
+}
+
+/// Show the last exported file in its folder.
+#[tauri::command]
+pub fn show_export(app: AppHandle, window: tauri::Window) -> Result<(), String> {
+    from_stats(&window)?;
+    if crate::config::test_dir().is_some() {
+        return Ok(());
+    }
+    let Some(path) = app.state::<StatsApp>().exported.lock().unwrap().clone() else { return Err("Nothing was exported yet".into()) };
+    let r = if cfg!(windows) {
+        std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn()
+    } else {
+        std::process::Command::new("open").arg("-R").arg(&path).spawn()
+    };
+    r.map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

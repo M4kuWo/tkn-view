@@ -245,6 +245,33 @@ test.describe("pay-per-use cards", () => {
   });
 });
 
+test.describe("a limit raised mid-window", () => {
+  test("the card says when, until the window resets", async ({ page }) => {
+    const raised = { ...win(80, 3000), raised_at: ago(25) };
+    await open(page, "index.html", { snapshot: snapshot([card({ weekly: raised }), card({ id: "plain" })]) });
+    const [c, plain] = [page.locator(".card").nth(0), page.locator(".card").nth(1)];
+    await expect(c.locator(".pct")).toHaveText(["80%", "80%"]);
+    await expect(c.locator(".note")).toHaveText(/^Limit raised \d{1,2}:\d\d/);
+    await expect(c.locator(".note")).toHaveAttribute("title", /weekly limit grew in the middle of its window/);
+    await expect(plain.locator(".note")).toHaveCount(0);
+  });
+
+  test("an older raise names the day; a warning or extra usage comes first", async ({ page }) => {
+    const old = { ...win(80, 3000), raised_at: ago(3 * 24 * 60) };
+    await open(page, "index.html", {
+      snapshot: snapshot([
+        card({ id: "old", weekly: old }),
+        card({ id: "warn", weekly: old, session: null, warning: "Session reset" }),
+        card({ id: "extra", weekly: old, session: win(0, 70), extra: { enabled: true, currency: "USD", spent: 1, limit_reached: false } }),
+      ]),
+    });
+    const notes = page.locator(".card .note");
+    await expect(notes.nth(0)).toHaveText(/^Limit raised [A-Z][a-z]+ \d{1,2}:\d\d/);
+    await expect(notes.nth(1)).toHaveText("Session reset");
+    await expect(notes.nth(2)).toHaveText("Extra · $1.00 spent");
+  });
+});
+
 test.describe("Claude extra usage", () => {
   const on = (over) => ({ enabled: true, currency: "USD", limit_reached: false, ...over });
   const out = win(0, 70); // the 5-hour limit used up, back in 70 minutes
@@ -309,11 +336,64 @@ test.describe("Claude extra usage", () => {
     await expect(rows.nth(1).locator(".pct")).toHaveText("$4.20");
   });
 
+  // Shown another way (Settings): estimates from the account's own use.
+  const est = { week_points_per_dollar: 1.2, tokens_per_dollar: 8e5 };
+  const shown = (mode, accounts) => ({ ...snapshot(accounts), extra_display: mode });
+
+  test("as percent with no cap: an estimate of how far past the week, money kept in the note", async ({ page }) => {
+    await open(page, "index.html", { snapshot: shown("percent", [card({ session: out, extra: on({ spent: 4.2, ...est }) })]) });
+    const c = page.locator(".card");
+    await expect(c.locator(".pct")).toHaveText(["+5%", "60%"]); // $4.20 x 1.2 points per dollar
+    await expect(c.locator(".pct").first()).not.toHaveClass(/money/);
+    await expect(c.locator(".note")).toHaveText("Extra · ≈5% of a week · $4.20");
+    await expect(c.locator(".note")).toHaveAttribute("title", /estimated from this account's own use/);
+  });
+
+  test("as percent with a cap: exact, the share of the cap left", async ({ page }) => {
+    await open(page, "index.html", { snapshot: shown("percent", [card({ session: out, extra: on({ spent: 18, limit: 50, used_percent: 36, ...est }) })]) });
+    const c = page.locator(".card");
+    await expect(c.locator(".pct").first()).toHaveText("64%");
+    await expect(c.locator(".note")).toHaveText("Extra · 64% of $50 left");
+  });
+
+  test("as tokens: an estimate, spent with no cap or left of a cap", async ({ page }) => {
+    await open(page, "index.html", {
+      snapshot: shown("tokens", [
+        card({ id: "nocap", session: out, extra: on({ spent: 4.2, ...est }) }),
+        card({ id: "cap", session: out, extra: on({ spent: 18, limit: 50, used_percent: 36, ...est }) }),
+      ]),
+    });
+    const [nocap, cap] = [page.locator(".card").nth(0), page.locator(".card").nth(1)];
+    await expect(nocap.locator(".pct").first()).toHaveText("+3.4M"); // $4.20 x 800k
+    await expect(nocap.locator(".note")).toHaveText("Extra · ≈3.4M tokens · $4.20");
+    await expect(cap.locator(".pct").first()).toHaveText("≈26M"); // $32 left x 800k
+    await expect(cap.locator(".note")).toHaveText("Extra · ≈26M tokens left of $50");
+  });
+
+  test("with nothing to estimate from yet, percent and tokens show money", async ({ page }) => {
+    for (const mode of ["percent", "tokens"]) {
+      await open(page, "index.html", { snapshot: shown(mode, [card({ session: out, extra: on({ spent: 4.2 }) })]) });
+      await expect(page.locator(".card .pct").first()).toHaveText("$4.20");
+      await expect(page.locator(".card .note")).toHaveText("Extra · $4.20 spent");
+    }
+    // Tokens with a cap but no estimate: the money left.
+    await open(page, "index.html", { snapshot: shown("tokens", [card({ session: out, extra: on({ spent: 18, limit: 50, used_percent: 36 }) })]) });
+    await expect(page.locator(".card .pct").first()).toHaveText("$32");
+  });
+
+  test("the cap reached reads the same in every mode", async ({ page }) => {
+    for (const mode of ["money", "percent", "tokens"]) {
+      await open(page, "index.html", { snapshot: shown(mode, [card({ session: out, extra: on({ spent: 50, limit: 50, used_percent: 100, limit_reached: true, ...est }) })]) });
+      await expect(page.locator(".card .pct").first()).toHaveText("0%");
+      await expect(page.locator(".card .note")).toHaveText("Extra usage used up");
+    }
+  });
+
   test("every extra-usage card keeps the size of the others", async ({ page }) => {
     // The page's own preview of every card state (opened as a file, no app).
     const url = require("url").pathToFileURL(require("path").join(__dirname, "../../src/index.html")).href;
     await page.goto(`${url}#states`);
-    await expect(page.locator(".card")).toHaveCount(14);
+    await expect(page.locator(".card")).toHaveCount(15);
     const heights = await page.locator(".card").evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height));
     expect(new Set(heights).size, `heights: ${heights}`).toBe(1);
     await expect(page.locator(".row.on-extra")).toHaveCount(4);

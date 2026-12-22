@@ -85,7 +85,7 @@ fn to_reading(account: &Value, limits: &Value) -> Option<Reading> {
     for name in ["primary", "secondary"] {
         let w = &rl[name];
         let Some(used) = w["usedPercent"].as_f64() else { continue };
-        let u = Used { used_percent: used, resets_at: w["resetsAt"].as_i64().and_then(|s| DateTime::from_timestamp(s, 0)) };
+        let u = Used { used_percent: used, resets_at: w["resetsAt"].as_i64().and_then(|s| DateTime::from_timestamp(s, 0)), raised_at: None };
         if w["windowDurationMins"].as_i64().unwrap_or(0) <= 360 {
             session = Some(u);
         } else {

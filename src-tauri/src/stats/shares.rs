@@ -42,17 +42,25 @@ struct Sample {
 }
 
 /// What a unit of use moves one account's limit, learned from its own
-/// readings: per window kind, nearest in time, same plan.
+/// readings: per window kind, nearest in time, same plan, and on the same
+/// side of every time the limit grew mid-window (`raises`: a bigger limit
+/// moves less for the same use).
 #[derive(Default)]
-struct Rates(Vec<Sample>);
+struct Rates(Vec<Sample>, Vec<DateTime<Utc>>);
 
 impl Rates {
+    /// How many raises came before `at`: samples are compared only within one.
+    fn era(&self, at: DateTime<Utc>) -> usize {
+        self.1.iter().filter(|r| **r <= at).count()
+    }
+
     fn rate(&self, at: DateTime<Utc>, by_cost: bool, plan: &Option<String>) -> Option<f64> {
         let far = Duration::days(RATE_DAYS);
+        let era = self.era(at);
         let mut near: Vec<&Sample> = self
             .0
             .iter()
-            .filter(|x| x.by_cost == by_cost && (x.at - at).abs() <= far)
+            .filter(|x| x.by_cost == by_cost && (x.at - at).abs() <= far && self.era(x.at) == era)
             .filter(|x| x.plan.is_none() || plan.is_none() || x.plan == *plan)
             .collect();
         near.sort_by_key(|x| (x.at - at).abs());
@@ -93,38 +101,64 @@ fn field(v: &mut SliceValue, w: Window) -> &mut f64 {
 
 struct Group {
     resets: DateTime<Utc>,
-    points: Vec<(DateTime<Utc>, f64)>,
+    /// (time, used %, the limit grew here: usage starts over from this one)
+    points: Vec<(DateTime<Utc>, f64, bool)>,
     plan: Option<String>,
+    /// When the limit grew inside this window, if it did.
+    raises: Vec<DateTime<Utc>>,
 }
 
 /// One account's readings of one kind, grouped into windows, oldest first.
 fn groups(history: &History, provider: &str, account: &str, w: Window) -> Vec<Group> {
-    let mut out: Vec<Group> = vec![];
+    // (the group, and its readings with the raise each one knows of)
+    let mut out: Vec<(Group, Vec<(DateTime<Utc>, f64, Option<DateTime<Utc>>)>)> = vec![];
     for o in history.series(provider, account, w) {
         let Some(r) = o.resets_at else { continue };
         // A reading belongs inside its own window.
         if o.at < r - length(w) - Duration::minutes(1) || o.at > r + Duration::minutes(1) {
             continue;
         }
-        let g = match out.iter_mut().rev().find(|g| (g.resets - r).abs() <= tolerance(w)) {
+        let g = match out.iter_mut().rev().find(|(g, _)| (g.resets - r).abs() <= tolerance(w)) {
             Some(g) => g,
             None => {
-                out.push(Group { resets: r, points: vec![], plan: None });
+                out.push((Group { resets: r, points: vec![], plan: None, raises: vec![] }, vec![]));
                 out.last_mut().unwrap()
             }
         };
-        g.points.push((o.at, o.used_percent));
+        g.1.push((o.at, o.used_percent, o.raised_at));
+        g.0.raises.extend(o.raised_at);
         if o.plan.is_some() {
-            g.plan = o.plan.clone();
+            g.0.plan = o.plan.clone();
         }
     }
-    out.sort_by_key(|g| g.resets);
-    // Readings of the same moment from several sources: lowest first, so
-    // the order they arrived in never decides who gets a rise.
-    for g in &mut out {
-        g.points.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    }
-    out
+    out.sort_by_key(|(g, _)| g.resets);
+    out.into_iter()
+        .map(|(mut g, mut raw)| {
+            // Readings of the same moment from several sources: lowest first,
+            // so the order they arrived in never decides who gets a rise.
+            raw.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            g.raises.sort();
+            g.raises.dedup();
+            // The limit grew: from each raise on, readings that don't know of
+            // it (an idle terminal's, from before) are left out, and the
+            // first one that does starts the usage over.
+            let era_of = |raised: Option<DateTime<Utc>>| raised.map_or(0, |t| g.raises.iter().filter(|r| **r <= t).count());
+            let mut era = 0;
+            g.points = raw
+                .into_iter()
+                .filter_map(|(at, used, raised)| {
+                    let e = era_of(raised);
+                    if e < era {
+                        return None;
+                    }
+                    let fresh = e > era;
+                    era = e;
+                    Some((at, used, fresh))
+                })
+                .collect();
+            g
+        })
+        .collect()
 }
 
 /// Work out the shares of every window that still has detailed slices or
@@ -136,10 +170,7 @@ pub fn work_out(stats: &mut Stats, history: &mut History, now: DateTime<Utc>) {
     for (provider, account) in accounts {
         for w in [Window::Session, Window::Weekly] {
             let all = groups(history, &provider, &account, w);
-            let mut rates = Rates::default();
-            for g in &all {
-                rates.0.extend(samples(stats, &provider, &account, w, g));
-            }
+            let rates = rates_of(stats, &provider, &account, w, &all);
             for g in all {
                 let start = g.resets - length(w);
                 let known = history.windows_of(&provider, &account, w).any(|s| (s.resets_at - g.resets).abs() <= tolerance(w));
@@ -155,6 +186,40 @@ pub fn work_out(stats: &mut Stats, history: &mut History, now: DateTime<Utc>) {
             }
         }
     }
+}
+
+fn rates_of(stats: &Stats, provider: &str, account: &str, w: Window, all: &[Group]) -> Rates {
+    let mut rates = Rates::default();
+    for g in all {
+        rates.0.extend(samples(stats, provider, account, w, g));
+        rates.1.extend(g.raises.iter().copied());
+    }
+    rates.1.sort();
+    rates
+}
+
+/// Percentage points of the weekly limit a dollar of use moves now, for
+/// this account (from its own readings, as for the shares; None until
+/// there is enough to go on, or since a raise of the limit).
+pub fn week_points_per_dollar(stats: &Stats, history: &History, provider: &str, account: &str, now: DateTime<Utc>) -> Option<f64> {
+    let all = groups(history, provider, account, Window::Weekly);
+    let plan = history.plans_of(provider, account).last().map(|p| p.plan.clone());
+    rates_of(stats, provider, account, Window::Weekly, &all).rate(now, true, &plan)
+}
+
+/// Tokens per dollar of this account's use in the last `RATE_DAYS` days
+/// (all of them, re-read context included, as they are billed), from the
+/// replies whose model has a price; None with less than a dollar to go on.
+pub fn tokens_per_dollar(stats: &Stats, provider: &str, account: &str, now: DateTime<Utc>) -> Option<f64> {
+    let from = now - Duration::days(RATE_DAYS);
+    let (mut tokens, mut cost) = (0u64, 0.0);
+    for (k, v) in &stats.slices {
+        if k.provider == provider && k.account == account && k.start >= from && k.start <= now && v.cost > 0.0 && v.unpriced == 0 {
+            tokens = tokens.saturating_add(v.tokens.total());
+            cost += v.cost;
+        }
+    }
+    (cost >= 1.0).then(|| tokens as f64 / cost)
 }
 
 /// The replies of one account in a window (not Unattributed, not merged
@@ -208,7 +273,12 @@ fn samples(stats: &Stats, provider: &str, account: &str, w: Window, g: &Group) -
     let gap = Duration::minutes(GAP_MINUTES);
     let (mut prev, mut top) = (start, 0.0f64);
     let mut out = vec![];
-    for &(at, used) in &g.points {
+    for &(at, used, raised) in &g.points {
+        if raised {
+            // A bigger limit from here: no pair across it.
+            (prev, top) = (at, used);
+            continue;
+        }
         let rise = (used - top).max(0.0);
         // An unchanged reading is sure at any length (equal readings in a
         // row are kept only first and last, so such a stretch often looks
@@ -246,9 +316,21 @@ fn one_window(stats: &mut Stats, provider: &str, account: &str, w: Window, start
     let (items, by_cost) = replies(stats, provider, account, start, end);
     let gap = Duration::minutes(GAP_MINUTES);
     let (mut prev, mut top, mut unattributed, mut estimated) = (start, 0.0f64, 0.0, 0.0);
+    let mut peak = 0.0f64;
+    let (mut full_at, mut raised_at) = (None, None);
     let mut adds: Vec<(usize, f64)> = vec![];
     let mut lost: Vec<(DateTime<Utc>, f64)> = vec![];
-    for &(at, used) in &g.points {
+    for &(at, used, raised) in &g.points {
+        if raised {
+            // The limit grew: usage starts over from this reading.
+            raised_at = raised_at.or(Some(at));
+            peak = peak.max(top);
+            (prev, top) = (at, used);
+            continue;
+        }
+        if used >= super::limits::FULL && full_at.is_none() {
+            full_at = Some(at);
+        }
         let rise = used - top;
         if rise > 0.0 {
             top = used;
@@ -298,11 +380,14 @@ fn one_window(stats: &mut Stats, provider: &str, account: &str, w: Window, start
         window: w,
         start,
         resets_at: end,
-        used: top,
+        // (After a raise: the most used of the limit before or after it.)
+        used: peak.max(top),
         unattributed,
         estimated,
         readings: g.points.len(),
         plan: g.plan.clone(),
+        full_at,
+        raised_at,
     }
 }
 
@@ -343,6 +428,7 @@ mod tests {
             source: "statusline".into(),
             session: String::new(),
             plan: Some("max".into()),
+            raised_at: None,
         });
     }
 
@@ -407,6 +493,73 @@ mod tests {
             reading_plan(h, &format!("{day}T{hour}:00:00Z"), before, Window::Weekly, resets, plan);
             reading_plan(h, &format!("{day}T{hour}:15:00Z"), before + rise, Window::Weekly, resets, plan);
         }
+    }
+
+    /// A reading that knows the limit grew inside its window at `raised`.
+    fn reading_raised(h: &mut History, at: &str, used: f64, resets: &str, raised: &str) {
+        reading(h, at, used, Window::Weekly, resets);
+        h.observations.iter_mut().filter(|o| o.at == t(at)).for_each(|o| o.raised_at = Some(t(raised)));
+    }
+
+    #[test]
+    fn a_limit_raised_mid_week_starts_the_usage_over_and_old_figures_stay_out() {
+        // As seen 2026-12-18: 100% used, then 20% with the same reset time
+        // after the admin's grant, while an idle terminal sent 99%.
+        let mut s = Stats::default();
+        let mut h = History::default();
+        let wk = "2026-12-19T05:00:00Z";
+        reading(&mut h, "2026-12-18T09:00:00Z", 90.0, Window::Weekly, wk);
+        reply(&mut s, "2026-12-18T09:05:00Z", "pc", "before", 1_000);
+        reading(&mut h, "2026-12-18T09:15:00Z", 100.0, Window::Weekly, wk);
+        reading_raised(&mut h, "2026-12-18T12:00:00Z", 20.0, wk, "2026-12-18T12:00:00Z");
+        reading(&mut h, "2026-12-18T12:10:00Z", 99.0, Window::Weekly, wk); // an idle terminal's
+        reply(&mut s, "2026-12-18T12:12:00Z", "pc", "after", 1_000);
+        reading_raised(&mut h, "2026-12-18T12:15:00Z", 22.0, wk, "2026-12-18T12:00:00Z");
+        work_out(&mut s, &mut h, t("2026-12-18T13:00:00Z"));
+        assert_eq!(share(&s, "h/o/before").1, 10.0);
+        assert_eq!(share(&s, "h/o/after").1, 2.0, "counted from the raise on, not from the old 100%");
+        let w = h.windows_of("claude", "acc", Window::Weekly).next().unwrap();
+        assert_eq!(w.used, 100.0, "the most of the limit used, before or after the raise");
+        assert_eq!(w.unattributed, 90.0, "the idle terminal's 99% added nothing");
+        assert_eq!(w.full_at, Some(t("2026-12-18T09:15:00Z")), "when it ran out, for the report");
+        assert_eq!(w.raised_at, Some(t("2026-12-18T12:00:00Z")));
+    }
+
+    #[test]
+    fn after_a_raise_the_points_per_dollar_are_learned_again() {
+        let mut s = Stats::default();
+        let mut h = History::default();
+        let wk = "2026-12-19T05:00:00Z";
+        learn(&mut s, &mut h, "2026-12-14", "max", wk, 10.0); // 0.25 points per dollar
+        let now = t("2026-12-14T20:00:00Z");
+        assert!((week_points_per_dollar(&s, &h, "claude", "acc", now).unwrap() - 0.25).abs() < 1e-9);
+        // The limit grows 5x: what was learned before is no guide any more.
+        let raise = "2026-12-15T09:00:00Z";
+        reading_raised(&mut h, raise, 3.0, wk, raise);
+        assert_eq!(week_points_per_dollar(&s, &h, "claude", "acc", t("2026-12-15T09:30:00Z")), None);
+        // Close pairs after it: $4 moves 0.5 points now (0.125 per dollar).
+        for (i, hour) in ["10", "11", "12", "13", "14"].iter().enumerate() {
+            let before = 3.0 + 0.5 * i as f64;
+            reply(&mut s, &format!("2026-12-15T{hour}:05:00Z"), "pc", "app", 1_000_000);
+            reading_raised(&mut h, &format!("2026-12-15T{hour}:00:00Z"), before, wk, raise);
+            reading_raised(&mut h, &format!("2026-12-15T{hour}:15:00Z"), before + 0.5, wk, raise);
+        }
+        let rate = week_points_per_dollar(&s, &h, "claude", "acc", t("2026-12-15T15:00:00Z")).unwrap();
+        assert!((rate - 0.125).abs() < 1e-9, "{rate}");
+    }
+
+    #[test]
+    fn tokens_per_dollar_come_from_the_accounts_own_priced_replies() {
+        let mut s = Stats::default();
+        let now = t("2026-12-18T12:00:00Z");
+        assert_eq!(tokens_per_dollar(&s, "claude", "acc", now), None);
+        reply(&mut s, "2026-12-18T09:05:00Z", "pc", "app", 100_000); // $0.40: not enough to go on
+        assert_eq!(tokens_per_dollar(&s, "claude", "acc", now), None);
+        reply(&mut s, "2026-12-18T10:05:00Z", "pc", "app", 1_000_000); // $4
+        let v = tokens_per_dollar(&s, "claude", "acc", now).unwrap();
+        assert!((v - 250_000.0).abs() < 1e-6, "{v}");
+        reply(&mut s, "2026-11-01T10:05:00Z", "pc", "app", 9_000_000); // too long ago to count
+        assert!((tokens_per_dollar(&s, "claude", "acc", now).unwrap() - 250_000.0).abs() < 1e-6);
     }
 
     #[test]

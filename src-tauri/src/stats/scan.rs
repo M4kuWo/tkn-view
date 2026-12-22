@@ -314,6 +314,7 @@ impl Scanner<'_> {
                                         source: "codex-log".into(),
                                         session: ctx.session.clone(),
                                         plan: l.plan.clone(),
+                                        raised_at: None,
                                     });
                                 }
                             }

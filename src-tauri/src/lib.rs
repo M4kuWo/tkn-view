@@ -11,6 +11,7 @@ mod menubar;
 mod model;
 mod providers;
 mod reqlog;
+mod pdf;
 mod stats;
 mod stats_app;
 mod update;
@@ -139,6 +140,8 @@ struct SettingsView {
     /// Pay-per-use accounts' monthly limits in dollars, by account id.
     spend_limits: std::collections::BTreeMap<String, f64>,
     menu_bar_account: String,
+    /// How the cards show Claude's extra usage (`config::EXTRA_DISPLAYS`).
+    extra_display: String,
     relay_on: bool,
     max_label: usize,
     sync: SyncView,
@@ -221,6 +224,7 @@ async fn get_settings(state: tauri::State<'_, AppState>) -> Result<SettingsView,
         sync_titles: cfg.share_session_titles,
         model_titles: cfg.model_titles,
         menu_bar_account: cfg.menu_bar_account.clone(),
+        extra_display: config::extra_display(&cfg.extra_display).to_string(),
         spend_limits: cfg.spend_limits.clone(),
         relay_on: !relay_url.is_empty(),
         max_label: config::MAX_LABEL,
@@ -895,6 +899,19 @@ async fn set_spend_limit(app: AppHandle, window: tauri::Window, account: String,
     .await
 }
 
+/// How the cards show Claude's extra usage: money, percent or tokens.
+#[tauri::command]
+async fn set_extra_display(app: AppHandle, mode: String) -> Result<(), String> {
+    if !config::EXTRA_DISPLAYS.contains(&mode.as_str()) {
+        return Err("Choose money, percent or tokens".into());
+    }
+    edit_config(&app, move |cfg| {
+        cfg.extra_display = mode;
+        Ok(())
+    })
+    .await
+}
+
 /// Name untitled sessions with a small model (`stats::namer`).
 #[tauri::command]
 async fn set_model_titles(app: AppHandle, on: bool) -> Result<(), String> {
@@ -1238,6 +1255,8 @@ async fn refresh(app: &AppHandle) {
     *state.last_refresh.lock().unwrap() = Some(Instant::now());
     let mut cfg = state.config.lock().unwrap().clone();
     let mut store = state.store.lock().await;
+    // What Stats learned (extra usage as a share or as tokens), for the cards and the sync.
+    stats_app::estimates(app, &mut store);
     // Paused (or the dev app while TKN View checks): only what's on this
     // computer is read; nothing goes to a provider or the sync.
     let paused = control::pause_reason(cfg.paused, cfg.demo);
@@ -1402,6 +1421,7 @@ fn toggle_panel(app: &AppHandle) {
 /// screen and two 1x screens): the panel opened at a random spot after a
 /// while; a second click put it back.
 fn place_panel(win: &tauri::WebviewWindow) {
+    bring_onto_a_display(win);
     let monitor_of = |w: &tauri::WebviewWindow| w.current_monitor().ok().flatten().map(|m| (m.position().x, m.position().y, m.scale_factor()));
     let before = monitor_of(win);
     place_panel_once(win);
@@ -1417,6 +1437,32 @@ fn place_panel(win: &tauri::WebviewWindow) {
             "display_changed": before != after,
         }));
     }
+}
+
+/// A panel left on a display that has since been unplugged is on no
+/// display at all; the positioner then can't place it (it measures from
+/// the window's own display) and it opens off-screen. Move it onto the
+/// tray icon's display first (else the main one); logged as
+/// `panel-rescued`.
+/// external screen was unplugged, clicking the icon or "Show usage" did
+/// nothing; the panel was at (-639, -383), on no display.
+fn bring_onto_a_display(win: &tauri::WebviewWindow) {
+    if matches!(win.current_monitor(), Ok(Some(_))) {
+        return;
+    }
+    let app = win.app_handle();
+    let tray_point = app
+        .tray_by_id(TRAY_ID)
+        .and_then(|t| t.rect().ok().flatten())
+        .map(|r| r.position.to_physical::<f64>(1.0));
+    let monitor = tray_point
+        .and_then(|p| win.monitor_from_point(p.x, p.y).ok().flatten())
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let Some(m) = monitor else { return };
+    let to = *m.position();
+    let from = win.outer_position().ok().map(|p| vec![p.x, p.y]);
+    let _ = win.set_position(to);
+    reqlog::record("", "panel-rescued", serde_json::json!({ "from": from, "to": [to.x, to.y] }));
 }
 
 fn place_panel_once(win: &tauri::WebviewWindow) {
@@ -1574,6 +1620,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             stats_app::open_stats,
             stats_app::get_stats,
+            stats_app::report_outline,
+            stats_app::export_report,
+            stats_app::report_data,
+            stats_app::report_drawn,
+            stats_app::show_export,
             get_snapshot,
             refresh_now,
             quit,
@@ -1596,6 +1647,7 @@ pub fn run() {
             set_sync,
             set_model_titles,
             set_menu_bar_account,
+            set_extra_display,
             set_spend_limit,
             set_device_name,
             get_connections,
@@ -1636,6 +1688,7 @@ pub fn run() {
                 accounts: vec![],
                 sync_error: None,
                 device_name: None,
+                extra_display: cfg.extra_display.clone(),
             };
             app.manage(AppState {
                 config: Mutex::new(cfg),

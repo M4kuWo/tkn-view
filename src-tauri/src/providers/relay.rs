@@ -49,11 +49,14 @@ pub type StatsSource = std::sync::Arc<dyn Fn(&Config, &[u8; 32]) -> Option<serde
 pub struct SharedWindow {
     pub used_percent: f64,
     pub resets_at: Option<i64>,
+    /// The limit grew inside this window then (older versions leave it out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raised_at: Option<i64>,
 }
 
 impl From<&Used> for SharedWindow {
     fn from(u: &Used) -> Self {
-        SharedWindow { used_percent: u.used_percent, resets_at: u.resets_at.map(|t| t.timestamp()) }
+        SharedWindow { used_percent: u.used_percent, resets_at: u.resets_at.map(|t| t.timestamp()), raised_at: u.raised_at.map(|t| t.timestamp()) }
     }
 }
 
@@ -785,7 +788,7 @@ fn to_reading(a: &SharedAccount, device: Option<&str>, from: &str) -> Option<Rea
     // Never let a computer with a fast clock push readings into the future.
     let observed_at = DateTime::from_timestamp(a.observed_at, 0)?.min(now);
     let w = |s: &Option<SharedWindow>| {
-        s.as_ref().map(|x| Used { used_percent: x.used_percent, resets_at: x.resets_at.and_then(|t| DateTime::from_timestamp(t, 0)) })
+        s.as_ref().map(|x| Used { used_percent: x.used_percent, resets_at: x.resets_at.and_then(|t| DateTime::from_timestamp(t, 0)), raised_at: x.raised_at.and_then(|t| DateTime::from_timestamp(t, 0)).map(|t| t.min(observed_at)) })
     };
     Some(Reading {
         provider: a.provider.clone(),
@@ -1349,7 +1352,7 @@ mod tests {
             free_resets: None,
             extra: None,
             observed_at: Utc::now().timestamp() + 3600,
-            session: Some(SharedWindow { used_percent: 10.0, resets_at: None }),
+            session: Some(SharedWindow { used_percent: 10.0, resets_at: None, raised_at: None }),
             weekly: None,
         };
         let r = to_reading(&a, Some("Work MacBook"), "macmac").unwrap();
@@ -1649,6 +1652,29 @@ mod tests {
     }
 
     #[test]
+    fn a_raised_limit_and_the_estimates_travel_and_arrive_checked() {
+        let now = Utc::now().timestamp();
+        let a: SharedAccount = serde_json::from_value(serde_json::json!({
+            "id": "abc", "label": "", "provider": "claude", "plan": null, "observed_at": now - 60,
+            "session": null,
+            "weekly": { "used_percent": 20.0, "resets_at": now + 86400, "raised_at": now + 3600 },
+            "extra": { "enabled": true, "currency": "USD", "spent": 4.2, "week_points_per_dollar": 1.2, "tokens_per_dollar": 8e5 }
+        }))
+        .unwrap();
+        let r = to_reading(&a, None, "pc").unwrap();
+        // A raise "in the future" (a fast clock) is taken as when it was read.
+        assert_eq!(r.weekly.as_ref().unwrap().raised_at.map(|t| t.timestamp()), Some(now - 60));
+        let x = r.extra.unwrap();
+        assert_eq!((x.week_points_per_dollar, x.tokens_per_dollar), (Some(1.2), Some(8e5)));
+        // Sent as it was read; an older computer's message has neither.
+        let back = SharedWindow::from(r.weekly.as_ref().unwrap());
+        assert_eq!(back.raised_at, Some(now - 60));
+        let old: SharedWindow = serde_json::from_value(serde_json::json!({ "used_percent": 5.0, "resets_at": null })).unwrap();
+        assert_eq!(old.raised_at, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("raised_at"));
+    }
+
+    #[test]
     fn the_relay_never_gets_emails_or_private_accounts() {
         let mut cfg = computer("pc", vec![
             acc("shared", "Home", 100),
@@ -1676,7 +1702,7 @@ mod tests {
                 email,
                 source: "statusline".into(),
                 observed_at: Utc::now(),
-                session: Some(Used { used_percent: 10.0, resets_at: None }),
+                session: Some(Used { used_percent: 10.0, resets_at: None, raised_at: None }),
                 weekly: None,
                 plan: None,
                 free_resets: None,

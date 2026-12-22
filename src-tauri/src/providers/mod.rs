@@ -22,6 +22,23 @@ use std::time::{Duration, Instant, SystemTime};
 pub struct Used {
     pub used_percent: f64,
     pub resets_at: Option<DateTime<Utc>>,
+    /// The limit grew inside this window at this time (`RAISE_POINTS`):
+    /// readings from before it are behind any reading from after it.
+    pub raised_at: Option<DateTime<Utc>>,
+}
+
+/// A fresh reading this much below the window's usage so far, with the
+/// same reset time, means the limit grew (an admin's grant, a plan change),
+/// not an old figure. Smaller drops are rounding or another source.
+pub const RAISE_POINTS: f64 = 15.0;
+
+/// Same window (`SAME_WINDOW`) of the same limit?
+pub fn same_window(a: &Used, b: &Used) -> bool {
+    match (a.resets_at, b.resets_at) {
+        (Some(x), Some(y)) => (x - y).abs() <= SAME_WINDOW,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Reset times this close apart are the same window (a source may round).
@@ -36,11 +53,13 @@ const SAME_WINDOW: chrono::Duration = chrono::Duration::minutes(10);
 /// place, and a free reset may lower its usage inside a window.
 /// showed 97% of the week left instead of 61% and "Session reset"; its
 /// status-line readings went 31, 3, 31, 34, 3 within one week.
+/// Within one window, a raised limit starts over: readings from after the
+/// raise (`raised_at`) are ahead of every reading from before it.
 pub fn behind(new: &Used, old: &Used) -> bool {
     match (new.resets_at, old.resets_at) {
         (Some(n), Some(o)) if n < o - SAME_WINDOW => true,
-        (Some(n), Some(o)) if (n - o).abs() <= SAME_WINDOW => new.used_percent < old.used_percent,
-        (None, None) => new.used_percent < old.used_percent,
+        _ if same_window(new, old) && new.raised_at != old.raised_at => new.raised_at < old.raised_at,
+        _ if same_window(new, old) => new.used_percent < old.used_percent,
         _ => false,
     }
 }
@@ -105,6 +124,20 @@ pub struct Store {
     /// Pay-per-use accounts' spend per day, by account id.
     spend: HashMap<String, push_files::SpendRecord>,
     codex: CodexSchedule,
+    /// What Stats learned about each account's use (`Estimates`), by id.
+    estimates: HashMap<String, Estimates>,
+    /// A usage-cache answer well below the window so far, waiting for the
+    /// next fetch to agree (`cache_raise`): (account id, 0 = 5-hour / 1 =
+    /// weekly) -> (fetched at, used %).
+    cache_low: HashMap<(String, usize), (DateTime<Utc>, f64)>,
+}
+
+/// Learned from an account's own use on this computer (`stats`), to show
+/// Claude's extra-usage money as a share of the weekly limit or as tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Estimates {
+    pub week_points_per_dollar: Option<f64>,
+    pub tokens_per_dollar: Option<f64>,
 }
 
 #[derive(Default)]
@@ -122,6 +155,11 @@ const CODEX_UNHINTED_EVERY: Duration = Duration::from_secs(600);
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 
 impl Store {
+    /// Replace what Stats learned about the accounts' use.
+    pub fn set_estimates(&mut self, e: HashMap<String, Estimates>) {
+        self.estimates = e;
+    }
+
     pub fn put(&mut self, r: Reading) {
         // Another computer's reading is kept per computer: two computers
         // showing the same account each keep theirs.
@@ -131,13 +169,20 @@ impl Store {
         };
         let key = (r.account_id(), source);
         let mut r = r;
+        if r.provider == "claude" && r.source == "usage-cache" && r.remote.is_none() {
+            self.cache_raise(&mut r);
+        }
         match self.readings.get(&key) {
             Some(old) if old.observed_at > r.observed_at => {}
             old => {
                 // A window this reading has behind the one kept stays as kept.
                 if let Some(old) = old.filter(|_| r.provider == "claude") {
                     for (new_w, old_w) in [(&mut r.session, &old.session), (&mut r.weekly, &old.weekly)] {
-                        if let (Some(n), Some(o)) = (new_w.as_ref(), old_w.as_ref()) {
+                        if let (Some(n), Some(o)) = (new_w.as_mut(), old_w.as_ref()) {
+                            // Going on from a raise this source already saw.
+                            if same_window(n, o) && n.raised_at.is_none() && o.raised_at.is_some() && n.used_percent >= o.used_percent {
+                                n.raised_at = o.raised_at;
+                            }
                             if behind(n, o) {
                                 *new_w = Some(o.clone());
                             }
@@ -145,6 +190,55 @@ impl Store {
                     }
                 }
                 self.readings.insert(key, r);
+            }
+        }
+    }
+
+    /// Claude Code's saved /usage result is the server's answer at the time
+    /// it was fetched, never an idle terminal's: well below what every
+    /// older reading of the same window says, twice in a row (two fetches
+    /// at least a minute apart, so one odd answer changes nothing), it is a
+    /// raised limit, from the first of the two.
+    fn cache_raise(&mut self, r: &mut Reading) {
+        let id = r.account_id();
+        let at = r.observed_at;
+        for pick in [0usize, 1] {
+            let n = if pick == 0 { r.session.as_mut() } else { r.weekly.as_mut() };
+            let Some(n) = n.filter(|n| n.raised_at.is_none() && n.resets_at.is_some()) else { continue };
+            let olds: Vec<(DateTime<Utc>, Used)> = self
+                .readings
+                .values()
+                .filter(|o| o.account_id() == id && o.provider == "claude")
+                .filter_map(|o| (if pick == 0 { o.session.clone() } else { o.weekly.clone() }).map(|u| (o.observed_at, u)))
+                .filter(|(_, o)| same_window(n, o))
+                .collect();
+            // Already raised: going on from there.
+            if let Some(raised) = olds.iter().filter_map(|(_, o)| o.raised_at).max() {
+                if raised <= at {
+                    n.raised_at = Some(raised);
+                }
+                continue;
+            }
+            // (Only readings from before it was fetched: a later, higher one
+            // is just use since then.)
+            let older_top = olds.iter().filter(|(t, _)| *t < at).map(|(_, o)| o.used_percent).fold(f64::NAN, f64::max);
+            let key = (id.clone(), pick);
+            if older_top - n.used_percent >= RAISE_POINTS {
+                match self.cache_low.get(&key) {
+                    Some(&(first, used)) if at - first >= chrono::Duration::minutes(1) && n.used_percent >= used - 1.0 => {
+                        n.raised_at = Some(first);
+                        self.cache_low.remove(&key);
+                    }
+                    Some(&(first, _)) if at - first >= chrono::Duration::minutes(1) || at < first => {
+                        self.cache_low.insert(key, (at, n.used_percent));
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.cache_low.insert(key, (at, n.used_percent));
+                    }
+                }
+            } else {
+                self.cache_low.remove(&key);
             }
         }
     }
@@ -395,7 +489,7 @@ pub fn shareable(cfg: &Config, store: &Store) -> Vec<relay::SharedAccount> {
                 provider: acc.provider.clone(),
                 plan: rs.iter().find_map(|r| r.plan.clone()),
                 free_resets: newest_free_resets(&rs),
-                extra: newest_extra(&rs),
+                extra: newest_extra(&rs).map(|x| with_estimates(x, &rs, store.estimates.get(&acc.id))),
                 observed_at: observed_at.timestamp(),
                 session: s.map(|(_, u)| relay::SharedWindow::from(&u)),
                 weekly: w.map(|(_, u)| relay::SharedWindow::from(&u)),
@@ -407,6 +501,17 @@ pub fn shareable(cfg: &Config, store: &Store) -> Vec<relay::SharedAccount> {
 /// The newest reading's extra usage that says anything about it (on or off).
 fn newest_extra(readings: &[&Reading]) -> Option<crate::model::Extra> {
     readings.iter().filter(|r| r.extra.is_some()).max_by_key(|r| r.observed_at).and_then(|r| r.extra.clone())
+}
+
+/// The extra usage with estimates to show it another way: this computer's
+/// own, else the ones another computer sent with it.
+fn with_estimates(mut x: crate::model::Extra, readings: &[&Reading], mine: Option<&Estimates>) -> crate::model::Extra {
+    let theirs = |f: fn(&crate::model::Extra) -> Option<f64>| {
+        readings.iter().filter_map(|r| r.extra.as_ref().and_then(f).map(|v| (r.observed_at, v))).max_by_key(|(at, _)| *at).map(|(_, v)| v)
+    };
+    x.week_points_per_dollar = mine.and_then(|e| e.week_points_per_dollar).or_else(|| theirs(|e| e.week_points_per_dollar));
+    x.tokens_per_dollar = mine.and_then(|e| e.tokens_per_dollar).or_else(|| theirs(|e| e.tokens_per_dollar));
+    x.sane().unwrap_or_default()
 }
 
 /// The newest reading's free resets that says anything about them.
@@ -443,7 +548,9 @@ pub fn build_snapshot(cfg: &Config, store: &Store) -> Snapshot {
         .iter()
         .filter(|a| !a.hidden)
         .map(|acc| {
-            let mut out = present(acc, &all.iter().copied().filter(|r| r.account_id() == acc.id).collect::<Vec<_>>(), now);
+            let mine: Vec<&Reading> = all.iter().copied().filter(|r| r.account_id() == acc.id).collect();
+            let mut out = present(acc, &mine, now);
+            out.extra = out.extra.take().map(|x| with_estimates(x, &mine, store.estimates.get(&acc.id)));
             if acc.provider == "claude-api" {
                 let source = all.iter().find(|r| r.account_id() == acc.id).map(|r| r.source.as_str()).unwrap_or("statusline");
                 spend_card(&mut out, store.spend_of(&acc.id), cfg.spend_limits.get(&acc.id).copied(), chrono::Local::now(), source);
@@ -459,6 +566,7 @@ pub fn build_snapshot(cfg: &Config, store: &Store) -> Snapshot {
         sync_error: None,
         device_name: Some(cfg.device_name.trim().to_string()).filter(|n| !n.is_empty()),
         paused: None,
+        extra_display: crate::config::extra_display(&cfg.extra_display).to_string(),
     }
 }
 
@@ -531,7 +639,7 @@ fn present(acc: &Account, readings: &[&Reading], now: DateTime<Utc>) -> AccountU
             expired.push(name.to_string()); // reset since we last heard: unknown, not 100%
             return None;
         }
-        Some(Window { left: crate::model::left_from_used(u.used_percent), resets_at: u.resets_at })
+        Some(Window { left: crate::model::left_from_used(u.used_percent), resets_at: u.resets_at, raised_at: u.raised_at })
     };
     out.session = to_window("Session", session.clone());
     out.weekly = to_window("Weekly", weekly.clone());
@@ -559,7 +667,7 @@ mod tests {
             email: email.into(),
             source: source.into(),
             observed_at: at,
-            session: Some(Used { used_percent: used, resets_at: Some(Utc::now() + chrono::Duration::hours(1)) }),
+            session: Some(Used { used_percent: used, resets_at: Some(Utc::now() + chrono::Duration::hours(1)), raised_at: None }),
             weekly: None,
             plan: None,
             free_resets: None,
@@ -727,11 +835,11 @@ mod tests {
         // As seen 2026-12-15: an idle terminal reports the week at 3% and a
         // 5-hour window that already ended, minutes after the real 31%.
         let week_end = Utc::now() + chrono::Duration::days(3);
-        let w = |used: f64| Some(Used { used_percent: used, resets_at: Some(week_end) });
+        let w = |used: f64| Some(Used { used_percent: used, resets_at: Some(week_end), raised_at: None });
         let mut good = reading("a@x.test", "statusline", 5, 20.0);
         good.weekly = w(31.0);
         let mut stale = reading("a@x.test", "statusline", 1, 50.0);
-        stale.session = Some(Used { used_percent: 50.0, resets_at: Some(Utc::now() - chrono::Duration::hours(3)) });
+        stale.session = Some(Used { used_percent: 50.0, resets_at: Some(Utc::now() - chrono::Duration::hours(3)), raised_at: None });
         stale.weekly = w(3.0);
         let mut s = Store::default();
         s.put(good);
@@ -750,16 +858,97 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_raised_mid_week_shows_and_old_figures_stay_behind_it() {
+        // As seen 2026-12-18: the week went from 100% used to 20% with the
+        // same reset time after the admin's grant.
+        let week_end = Utc::now() + chrono::Duration::days(1);
+        let raised_at = Utc::now() - chrono::Duration::minutes(3);
+        let w = |used: f64, raised: Option<DateTime<Utc>>| Some(Used { used_percent: used, resets_at: Some(week_end), raised_at: raised });
+        let mut s = Store::default();
+        let mut before = reading("a@x.test", "relay", 30, 10.0);
+        before.weekly = w(100.0, None);
+        s.put(before);
+        let mut after = reading("a@x.test", "statusline", 3, 10.0);
+        after.weekly = w(20.0, Some(raised_at));
+        s.put(after);
+        let card = &build_snapshot(&cfg_with("a@x.test"), &s).accounts[0];
+        assert_eq!(card.weekly.as_ref().unwrap().left, 80.0, "the raised limit, not the 100% from before");
+        assert_eq!(card.weekly.as_ref().unwrap().raised_at, Some(raised_at));
+        // A newer figure from before the raise (another computer that hasn't
+        // seen it yet) stays behind it.
+        let mut late = reading("a@x.test", "relay", 0, 10.0);
+        late.remote = Some(Remote { id: account_id("claude", "a@x.test"), label: String::new(), device: None, from: "mac".into() });
+        late.weekly = w(99.0, None);
+        s.put(late);
+        assert_eq!(build_snapshot(&cfg_with("a@x.test"), &s).accounts[0].weekly.as_ref().unwrap().left, 80.0);
+        // The same source going on from the raise keeps knowing of it.
+        let mut more = reading("a@x.test", "statusline", 0, 10.0);
+        more.weekly = w(22.0, None);
+        s.put(more);
+        let card = &build_snapshot(&cfg_with("a@x.test"), &s).accounts[0];
+        assert_eq!(card.weekly.as_ref().unwrap().left, 78.0);
+        assert_eq!(card.weekly.as_ref().unwrap().raised_at, Some(raised_at));
+        // The next week: no raise any more.
+        let mut next = reading("a@x.test", "statusline", 0, 10.0);
+        next.weekly = Some(Used { used_percent: 1.0, resets_at: Some(week_end + chrono::Duration::days(7)), raised_at: None });
+        next.observed_at = Utc::now() + chrono::Duration::seconds(1);
+        s.put(next);
+        assert_eq!(build_snapshot(&cfg_with("a@x.test"), &s).accounts[0].weekly.as_ref().unwrap().raised_at, None);
+    }
+
+    #[test]
+    fn claude_codes_saved_usage_says_the_limit_grew_once_two_fetches_agree() {
+        let week_end = Utc::now() + chrono::Duration::days(1);
+        let w = |used: f64| Some(Used { used_percent: used, resets_at: Some(week_end), raised_at: None });
+        let mut s = Store::default();
+        let mut blocked = reading("a@x.test", "statusline", 60, 10.0);
+        blocked.weekly = w(100.0);
+        s.put(blocked);
+        let mut first = reading("a@x.test", "usage-cache", 20, 10.0);
+        first.weekly = w(20.0);
+        let first_at = first.observed_at;
+        s.put(first);
+        assert_eq!(build_snapshot(&cfg_with("a@x.test"), &s).accounts[0].weekly.as_ref().unwrap().left, 0.0, "one answer isn't enough");
+        let mut second = reading("a@x.test", "usage-cache", 10, 10.0);
+        second.weekly = w(21.0);
+        s.put(second);
+        let card = &build_snapshot(&cfg_with("a@x.test"), &s).accounts[0];
+        assert_eq!(card.weekly.as_ref().unwrap().left, 79.0);
+        assert_eq!(card.weekly.as_ref().unwrap().raised_at, Some(first_at), "from the first of the two");
+    }
+
+    #[test]
+    fn extra_usage_carries_this_computers_estimates_else_the_ones_that_came_with_it() {
+        let mut s = Store::default();
+        let mut r = reading("a@x.test", "relay", 0, 100.0);
+        r.extra = Some(crate::model::Extra { week_points_per_dollar: Some(2.0), tokens_per_dollar: Some(5e5), ..extra_on(4.2) });
+        s.put(r);
+        let x = build_snapshot(&cfg_with("a@x.test"), &s).accounts[0].extra.clone().unwrap();
+        assert_eq!((x.week_points_per_dollar, x.tokens_per_dollar), (Some(2.0), Some(5e5)));
+        let id = account_id("claude", "a@x.test");
+        s.set_estimates([(id, Estimates { week_points_per_dollar: Some(1.5), tokens_per_dollar: None })].into_iter().collect());
+        let x = build_snapshot(&cfg_with("a@x.test"), &s).accounts[0].extra.clone().unwrap();
+        assert_eq!((x.week_points_per_dollar, x.tokens_per_dollar), (Some(1.5), Some(5e5)));
+        // Nonsense from another computer is dropped.
+        let mut bad = reading("b@x.test", "relay", 0, 100.0);
+        bad.extra = Some(crate::model::Extra { week_points_per_dollar: Some(f64::INFINITY), tokens_per_dollar: Some(-1.0), ..extra_on(1.0) });
+        let mut s = Store::default();
+        s.put(bad);
+        let x = build_snapshot(&cfg_with("b@x.test"), &s).accounts[0].extra.clone().unwrap();
+        assert_eq!((x.week_points_per_dollar, x.tokens_per_dollar), (None, None));
+    }
+
+    #[test]
     fn a_real_reset_still_shows_at_once() {
         let mut s = Store::default();
         s.put(reading("a@x.test", "statusline", 10, 90.0));
         let mut next = reading("a@x.test", "statusline", 0, 2.0);
-        next.session = Some(Used { used_percent: 2.0, resets_at: Some(Utc::now() + chrono::Duration::hours(5)) });
+        next.session = Some(Used { used_percent: 2.0, resets_at: Some(Utc::now() + chrono::Duration::hours(5)), raised_at: None });
         s.put(next);
         assert_eq!(build_snapshot(&cfg_with("a@x.test"), &s).accounts[0].session.as_ref().unwrap().left, 98.0);
         // Same window, more used: the newer figure, as always.
         let mut more = reading("a@x.test", "statusline", 0, 4.0);
-        more.session = Some(Used { used_percent: 4.0, resets_at: Some(Utc::now() + chrono::Duration::hours(5)) });
+        more.session = Some(Used { used_percent: 4.0, resets_at: Some(Utc::now() + chrono::Duration::hours(5)), raised_at: None });
         s.put(more);
         assert_eq!(build_snapshot(&cfg_with("a@x.test"), &s).accounts[0].session.as_ref().unwrap().left, 96.0);
     }
@@ -794,7 +983,7 @@ mod tests {
     }
 
     fn extra_on(spent: f64) -> crate::model::Extra {
-        crate::model::Extra { enabled: true, currency: "USD".into(), spent: Some(spent), limit: None, used_percent: None, limit_reached: false }
+        crate::model::Extra { enabled: true, currency: "USD".into(), spent: Some(spent), limit: None, used_percent: None, limit_reached: false, ..Default::default() }
     }
 
     #[test]
@@ -827,7 +1016,7 @@ mod tests {
     fn expired_window_is_unknown_not_full() {
         let mut r = reading("a@x.test", "statusline", 1, 90.0);
         r.session.as_mut().unwrap().resets_at = Some(Utc::now() - chrono::Duration::minutes(5));
-        r.weekly = Some(Used { used_percent: 20.0, resets_at: Some(Utc::now() + chrono::Duration::days(2)) });
+        r.weekly = Some(Used { used_percent: 20.0, resets_at: Some(Utc::now() + chrono::Duration::days(2)), raised_at: None });
         let mut s = Store::default();
         s.put(r);
         let mut cfg = Config::default();

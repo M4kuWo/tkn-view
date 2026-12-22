@@ -37,7 +37,7 @@ pub fn login(file: &Path) -> Option<(String, String)> {
 fn window(v: &Value) -> Option<Used> {
     let used = v.get("utilization_precise").and_then(Value::as_f64).or_else(|| v.get("utilization")?.as_f64())?;
     let resets_at = v["resets_at"].as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc));
-    Some(Used { used_percent: used, resets_at })
+    Some(Used { used_percent: used, resets_at, raised_at: None })
 }
 
 pub fn read(file: &Path) -> Option<Reading> {
@@ -92,6 +92,7 @@ fn extra(u: &Value) -> Option<Extra> {
         limit: cap.and_then(money),
         used_percent: if capped { s["percent"].as_f64().or_else(|| x["utilization"].as_f64()) } else { None },
         limit_reached: x["spend_limit_reached"].as_bool().unwrap_or(false),
+        ..Default::default()
     }
     .sane()
 }
@@ -130,7 +131,7 @@ mod tests {
         let x = extra(&usage(on(false), json!({ "enabled": true, "used": used(420), "limit": null, "cap": null, "percent": 0 }))).unwrap();
         assert_eq!(
             x,
-            Extra { enabled: true, currency: "USD".into(), spent: Some(4.2), limit: None, used_percent: None, limit_reached: false }
+            Extra { enabled: true, currency: "USD".into(), spent: Some(4.2), limit: None, used_percent: None, limit_reached: false, ..Default::default() }
         );
     }
 

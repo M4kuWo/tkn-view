@@ -15,7 +15,7 @@ fn unix(v: &Value) -> Option<DateTime<Utc>> {
 }
 
 fn used(v: &Value) -> Option<Used> {
-    Some(Used { used_percent: v.get("used_percent")?.as_f64()?, resets_at: unix(&v["resets_at"]) })
+    Some(Used { used_percent: v.get("used_percent")?.as_f64()?, resets_at: unix(&v["resets_at"]), raised_at: unix(&v["raised_at"]) })
 }
 
 /// Every Claude reading on disk, with the config folder it came from.
@@ -168,6 +168,14 @@ pub fn codex_hint_at() -> i64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_saved_window_keeps_when_its_limit_was_raised() {
+        let u = used(&json!({ "used_percent": 20.0, "resets_at": 4102444800i64, "raised_at": 4102000000i64 })).unwrap();
+        assert_eq!(u.raised_at.map(|t| t.timestamp()), Some(4102000000));
+        // Files from before (and the Python fallback) have none.
+        assert_eq!(used(&json!({ "used_percent": 20.0, "resets_at": 4102444800i64 })).unwrap().raised_at, None);
+    }
 
     #[test]
     fn readings_the_hook_kept_come_in_once_with_their_own_times() {

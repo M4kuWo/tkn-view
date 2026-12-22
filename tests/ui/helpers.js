@@ -53,6 +53,7 @@ function settings() {
     sync_titles: true,
     model_titles: false,
     menu_bar_account: "",
+    extra_display: "money",
     sync_order: false,
     relay_on: true,
     max_label: 12,

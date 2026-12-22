@@ -492,3 +492,166 @@ test.describe("panel → stats", () => {
     expect((await calls(page, "open_stats")).map((c) => c.args)).toEqual([{ account: "c" }]);
   });
 });
+
+const ACCOUNTS = [
+  { id: "a", label: "Personal", provider: "claude" },
+  { id: "c", label: "Coder", provider: "codex" },
+];
+
+// The local dates the period buttons stand for, as the page works them out.
+function ymd(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+const today = () => ymd(new Date());
+// The boxes are drawn over their checkbox: a click goes to the label, as a person's would.
+const tick = (page, sel) => page.locator("label.check", { has: page.locator(sel) }).click();
+const monthStart = () => ymd(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
+
+test.describe("stats: switch account", () => {
+  test("the account in the title opens a list of the others and switches to one", async ({ page }) => {
+    await open(page, "stats.html", { stats: stats({ accounts: ACCOUNTS }) });
+    await expect(page.locator("#switch")).toHaveText("Personal");
+    await page.locator("#switch").click();
+    await expect(page.locator(".acct-menu button")).toHaveText(["Personal", "Coder"]);
+    await expect(page.locator(".acct-menu button.on")).toHaveText("Personal");
+    await shot(page, "stats-switch");
+    await page.locator(".acct-menu button", { hasText: "Coder" }).click();
+    expect((await calls(page, "open_stats")).map((c) => c.args)).toEqual([{ account: "c" }]);
+    await expect(page.locator(".acct-menu")).toHaveCount(0);
+    // The app shows that account and says so.
+    await page.evaluate(() => {
+      window.__FAKE__.stats.account = { id: "c", label: "Coder", provider: "codex" };
+      window.__emit("stats-target");
+    });
+    await expect(page.locator("#switch")).toHaveText("Coder");
+  });
+
+  test("the list closes with Escape or a click elsewhere; the same account asks nothing", async ({ page }) => {
+    await open(page, "stats.html", { stats: stats({ accounts: ACCOUNTS }) });
+    await page.locator("#switch").click();
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".acct-menu")).toHaveCount(0);
+    await page.locator("#switch").click();
+    await page.locator(".summary").click();
+    await expect(page.locator(".acct-menu")).toHaveCount(0);
+    await page.locator("#switch").click();
+    await page.locator(".acct-menu button", { hasText: "Personal" }).click();
+    expect(await calls(page, "open_stats")).toHaveLength(0);
+  });
+
+  test("with one account the title is just its name", async ({ page }) => {
+    await open(page, "stats.html", { stats: stats({ accounts: [ACCOUNTS[0]] }) });
+    await expect(page.locator(".who-title")).toHaveText("Personal");
+    await expect(page.locator("#switch")).toHaveCount(0);
+  });
+});
+
+test.describe("stats: export a report", () => {
+  test("opens on the account shown and this month, and says what the dates hold", async ({ page }) => {
+    await open(page, "stats.html", { stats: stats({ accounts: ACCOUNTS }) });
+    await expect(page.locator("#export")).toBeVisible();
+    await page.locator("#export").click();
+    await expect(page.locator("#title")).toHaveText("Export report");
+    await expect(page.locator("#export")).toBeHidden();
+    await expect(page.locator("#exp-accounts input:checked")).toHaveCount(1);
+    await expect(page.locator('[data-exp-account="a"]')).toBeChecked();
+    await expect(page.locator("#exp-from")).toHaveValue(monthStart());
+    await expect(page.locator("#exp-to")).toHaveValue(today());
+    expect((await calls(page, "report_outline")).map((c) => c.args)).toEqual([{ accounts: ["a"], from: monthStart(), to: today() }]);
+    await expect(page.locator("#exp-outline")).toHaveText("2 weekly windows. The first began before the first day: it's shown in full, marked.");
+    await shot(page, "stats-export");
+    await page.locator("#back").click();
+    await expect(page.locator(".summary")).toBeVisible();
+    await expect(page.locator("#switch")).toBeVisible();
+  });
+
+  test("sends what was chosen and says where it went", async ({ page }) => {
+    await open(page, "stats.html", { stats: stats({ accounts: ACCOUNTS }) });
+    await page.locator("#export").click();
+    await page.locator('[data-format="xlsx"]').click();
+    await page.locator('[data-preset="work"]').click();
+    await expect(page.locator('[data-exp-part="days"]')).not.toBeChecked();
+    await expect(page.locator('[data-exp-flag="no_titles"]')).toBeChecked();
+    await tick(page, '[data-exp-account="c"]');
+    await page.locator("#do-export").click();
+    await expect(page.locator("#exp-status")).toHaveText("Saved “TKN View report.xlsx”. Show in folder");
+    const [sent] = (await calls(page, "export_report")).map((c) => c.args.request);
+    expect(sent).toEqual({
+      accounts: ["a", "c"],
+      from: monthStart(),
+      to: today(),
+      format: "xlsx",
+      parts: { summary: true, weeks: true, days: false, projects: true, sessions: false, models: false, efforts: false, computers: false },
+      numbers: { percent: true, cost: true, tokens: false },
+      projects: null,
+      hide_names: false,
+      no_titles: true,
+    });
+    await page.locator("#exp-show").click();
+    expect(await calls(page, "show_export")).toHaveLength(1);
+    // The choices are kept for next time (not the accounts).
+    await page.reload();
+    await page.locator("#export").click();
+    await expect(page.locator('[data-format="xlsx"]')).toHaveClass(/on/);
+    await expect(page.locator('[data-preset="work"]')).toHaveClass(/on/);
+    await expect(page.locator("#exp-accounts input:checked")).toHaveCount(1);
+  });
+
+  test("some projects, hidden names, other dates", async ({ page }) => {
+    await open(page, "stats.html", { stats: stats({ accounts: ACCOUNTS }) });
+    await page.locator("#export").click();
+    await expect(page.locator(".proj-row span")).toHaveText("Projects: all 2");
+    await page.locator("#exp-choose").click();
+    await tick(page, '[data-exp-project="p2"]');
+    await expect(page.locator(".proj-row span")).toHaveText("Projects: 1 of 2");
+    await tick(page, '[data-exp-flag="hide_names"]');
+    await page.locator('[data-period="lastweek"]').click();
+    const outlines = await calls(page, "report_outline");
+    expect(outlines).toHaveLength(2);
+    expect(outlines[1].args.from < outlines[1].args.to).toBe(true);
+    await page.locator("#do-export").click();
+    const [sent] = (await calls(page, "export_report")).map((c) => c.args.request);
+    expect([sent.projects, sent.hide_names, sent.from, sent.to]).toEqual([["p1"], true, outlines[1].args.from, outlines[1].args.to]);
+    await page.locator("#exp-all").click();
+    await expect(page.locator(".proj-row span")).toHaveText("Projects: all 2");
+  });
+
+  test("a CSV greys out the parts; nothing to export keeps the button off", async ({ page }) => {
+    await open(page, "stats.html", { stats: stats({ accounts: ACCOUNTS }) });
+    await page.locator("#export").click();
+    await page.locator('[data-format="csv"]').click();
+    await expect(page.locator('[data-exp-part="summary"]')).toBeDisabled();
+    await expect(page.locator("#exp-parts .hint")).toHaveText("A CSV is one table: a row per day, project, model, effort and computer.");
+    for (const n of ["percent", "cost", "tokens"]) await tick(page, `[data-exp-number="${n}"]`);
+    await expect(page.locator("#do-export")).toBeDisabled();
+    await expect(page.locator("#exp-status")).toHaveText("Choose at least one kind of number.");
+    await tick(page, '[data-exp-number="cost"]');
+    await tick(page, '[data-exp-account="a"]');
+    await expect(page.locator("#exp-status")).toHaveText("Choose at least one account.");
+    await tick(page, '[data-exp-account="a"]');
+    await page.locator('[data-format="pdf"]').click();
+    for (const p of ["summary", "weeks", "days", "projects", "models", "efforts", "computers"]) await tick(page, `[data-exp-part="${p}"]`);
+    await expect(page.locator("#exp-status")).toHaveText("Choose at least one part to put in.");
+    await expect(page.locator('[data-preset="custom"]')).toHaveClass(/on/);
+    expect(await calls(page, "export_report")).toHaveLength(0);
+  });
+
+  test("while it's made the button waits; a cancelled save says nothing, a failed one says why", async ({ page }) => {
+    await open(page, "stats.html", { stats: stats({ accounts: ACCOUNTS }), exportCancel: true, exportDelay: 300 });
+    await page.locator("#export").click();
+    await page.locator("#do-export").click();
+    await expect(page.locator("#exp-status")).toHaveText("Making the report…");
+    await expect(page.locator("#do-export")).toBeDisabled();
+    await expect(page.locator("#exp-status")).toHaveText("You pick where it's saved. Nothing is sent anywhere.");
+    await page.evaluate(() => Object.assign(window.__FAKE__, { exportCancel: false, exportError: "Couldn't save the report: access denied" }));
+    await page.locator("#do-export").click();
+    await expect(page.locator("#exp-status.error")).toHaveText("Couldn't save the report: access denied");
+  });
+
+  test("where the system's print window saves the PDF, the page says so", async ({ page }) => {
+    await open(page, "stats.html", { stats: stats({ accounts: ACCOUNTS }), printWindow: true });
+    await page.locator("#export").click();
+    await page.locator("#do-export").click();
+    await expect(page.locator("#exp-status")).toHaveText("In the print window, choose Save as PDF.");
+  });
+});

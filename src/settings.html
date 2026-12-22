@@ -65,6 +65,17 @@
       <p class="hint">Shows that account's lower window: S is the 5-hour window, W the weekly one. If the account has no numbers yet, the first card that has is shown.</p>
     </section>
 
+    <section class="group" id="extra-group">
+      <h2>Claude extra usage</h2>
+      <span class="field-label" id="extra-display-label">Show extra usage as</span>
+      <div class="seg" id="extra-display" role="radiogroup" aria-labelledby="extra-display-label">
+        <button type="button" role="radio" data-mode="money">Money</button>
+        <button type="button" role="radio" data-mode="percent">Percent</button>
+        <button type="button" role="radio" data-mode="tokens">Tokens</button>
+      </div>
+      <p class="hint">Extra usage is paid per use once a plan limit is used up. Money is exact. Percent is exact when your extra usage has a monthly cap; without one it's an estimate of how far past the weekly limit you are. Tokens are always an estimate. Estimates are learned from the account's own use; until there's enough to go on, the card shows money.</p>
+    </section>
+
     <section class="group" id="stats-group">
       <h2>Stats</h2>
       <label class="check"><input type="checkbox" id="model-titles" /><span class="box"></span>Name untitled sessions with Claude</label>

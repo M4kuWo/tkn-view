@@ -80,6 +80,9 @@ pub struct Query<'a> {
     /// This computer's device id and the names of all computers.
     pub me: &'a str,
     pub computer_names: &'a HashMap<String, String>,
+    /// Only these projects (a report of some of them); None: all. Rises no
+    /// reply explains (Unattributed) stay.
+    pub only: Option<&'a std::collections::BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -426,6 +429,8 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
             if k.project == UNATTRIBUTED {
                 unattributed += share_of(v);
                 lost.push((k, v));
+            } else if q.only.is_some_and(|only| !only.contains(&k.project)) {
+                continue;
             } else {
                 items.push((k, v));
             }
@@ -634,6 +639,7 @@ mod tests {
             source: "statusline".into(),
             session: String::new(),
             plan: plan.map(str::to_string),
+            raised_at: None,
         });
     }
 
@@ -650,6 +656,7 @@ mod tests {
             offset: FixedOffset::east_opt(2 * 3600).unwrap(), // local midnight: 22:00 UTC
             me: "pc",
             computer_names: names,
+            only: None,
         }
     }
 

@@ -312,20 +312,114 @@ fn record(home: &Path, claude_dir: &Path, from_env: bool, data: &Value) -> Resul
     let Some(email) = state.oauth_account.and_then(|a| a.email_address).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
+    let key = account_key(&email);
+    // Each terminal's own last numbers, so an idle one's old figures don't
+    // replace newer ones and a limit raised mid-window is recognised.
+    let terminals = state_dir(home).join("terminals").join(format!("claude-{key}.json"));
+    let mut state: Value = read_bytes(&terminals)?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let at = now();
+    let Some((session, weekly)) = settle(&mut state, data["session_id"].as_str(), session, weekly, at) else {
+        let _ = write_json(&terminals, &state);
+        return Ok(()); // only old figures: nothing new to say
+    };
+    write_json(&terminals, &state)?;
     let reading = json!({
         "v": 2,
         "provider": "claude",
         "account": email, // local only; the app sends an opaque id to other computers
         "config_dir": claude_dir.to_string_lossy(),
         "source": "statusline",
-        "observed_at": now(),
+        "observed_at": at,
         "session": session,
         "weekly": weekly,
     });
-    let key = account_key(&email);
     write_json(&state_dir(home).join("latest").join(format!("claude-{key}.json")), &reading)?;
     append_history(&state_dir(home).join("history").join(format!("claude-{key}.jsonl")), &reading);
     Ok(())
+}
+
+/// A terminal's numbers this far apart in reset time are the same window
+/// (`providers::SAME_WINDOW`).
+const SAME_WINDOW_SECS: i64 = 600;
+/// Terminals not heard from for this long are forgotten (a week and a bit).
+const TERMINAL_DAYS: i64 = 8;
+
+/// Settle one status-line update against the account's numbers so far
+/// (`state`: the current value of each window, and each terminal's own
+/// last numbers by a hash of its session id). Every open Claude Code
+/// terminal redraws its status line with the last limits *it* received, so
+/// an idle one keeps sending old figures; numbers that moved since that
+/// terminal's last update are new. Per window:
+/// - a later window (reset time) replaces the current one; an earlier one is old;
+/// - in the same window, more used is newer (usage only goes up), except
+///   that after a raise only a terminal whose numbers moved can say so
+///   (the others still have their figures from before it);
+/// - less used is old, unless that terminal's numbers moved and it is
+///   `providers::RAISE_POINTS` or more below: the limit grew (an admin's
+///   grant, a plan change), marked with `raised_at`.
+/// Returns the account's numbers to save, or None when this update had
+/// only old figures.
+pub fn settle(state: &mut Value, session_id: Option<&str>, session: Option<Value>, weekly: Option<Value>, now: i64) -> Option<(Option<Value>, Option<Value>)> {
+    if !state.is_object() {
+        *state = json!({});
+    }
+    if !state["current"].is_object() {
+        state["current"] = json!({});
+    }
+    if !state["terminals"].is_object() {
+        state["terminals"] = json!({});
+    }
+    let id = session_id.filter(|s| !s.is_empty()).map(|s| Sha256::digest(s.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect::<String>());
+    let mut any = false;
+    for (name, new) in [("session", session), ("weekly", weekly)] {
+        let Some(new) = new else { continue };
+        let prev = id.as_ref().map(|i| state["terminals"][i][name].clone()).filter(|v| v.is_object());
+        let moved = prev.as_ref().is_some_and(|p| p["used_percent"] != new["used_percent"] || p["resets_at"] != new["resets_at"]);
+        let cur = state["current"][name].clone();
+        let used = |v: &Value| v["used_percent"].as_f64().unwrap_or(0.0);
+        let take = if !cur.is_object() {
+            Some(None)
+        } else {
+            match (new["resets_at"].as_i64(), cur["resets_at"].as_i64()) {
+                (Some(n), Some(c)) if n > c + SAME_WINDOW_SECS => Some(None),
+                (Some(n), Some(c)) if n < c - SAME_WINDOW_SECS => None,
+                (Some(_), None) => Some(None),
+                (None, Some(_)) => None,
+                _ => {
+                    let raised = cur["raised_at"].as_i64();
+                    if used(&new) > used(&cur) {
+                        (raised.is_none() || moved).then_some(raised)
+                    } else if used(&new) == used(&cur) {
+                        Some(raised)
+                    } else if moved && used(&cur) - used(&new) >= crate::providers::RAISE_POINTS {
+                        Some(Some(now))
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(i) = &id {
+            if !state["terminals"][i].is_object() {
+                state["terminals"][i] = json!({});
+            }
+            state["terminals"][i][name] = new.clone();
+            state["terminals"][i]["at"] = json!(now);
+        }
+        if let Some(raised) = take {
+            let mut v = new;
+            if let Some(r) = raised {
+                v["raised_at"] = json!(r);
+            }
+            state["current"][name] = v;
+            any = true;
+        }
+    }
+    if let Some(t) = state["terminals"].as_object_mut() {
+        t.retain(|_, v| v["at"].as_i64().unwrap_or(0) >= now - TERMINAL_DAYS * 86400);
+    }
+    let pick = |name: &str| Some(state["current"][name].clone()).filter(|v| v.is_object());
+    any.then(|| (pick("session"), pick("weekly")))
 }
 
 /// The sign-in a pay-per-use Claude Code runs under: its Console login's
@@ -1005,6 +1099,83 @@ mod tests {
         assert_eq!(saved["session"]["used_percent"], 20.0);
         assert_eq!(saved["weekly"]["resets_at"], 4102444800i64);
         assert!(!saved.to_string().contains("token"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// One window as the hook saves it.
+    fn win(used: f64, resets: i64) -> Option<Value> {
+        Some(json!({ "used_percent": used, "resets_at": resets }))
+    }
+
+    /// Settle a weekly reading from one terminal; the account's weekly used %
+    /// and raise time after it, or None when it was only old figures.
+    fn week(state: &mut Value, terminal: &str, used: f64, now: i64) -> Option<(f64, Option<i64>)> {
+        settle(state, Some(terminal), None, win(used, WEEK_END), now)
+            .map(|(_, w)| w.unwrap())
+            .map(|w| (w["used_percent"].as_f64().unwrap(), w["raised_at"].as_i64()))
+    }
+
+    const WEEK_END: i64 = 4102444800;
+
+    #[test]
+    fn an_idle_terminals_old_figures_are_never_saved() {
+        // As seen 2026-12-15: idle terminals kept sending the week at 3%
+        // between the real 31% and 34%.
+        let mut st = Value::Null;
+        assert_eq!(week(&mut st, "busy", 31.0, 100), Some((31.0, None)));
+        assert_eq!(week(&mut st, "idle", 3.0, 110), None, "a terminal first heard at a lower figure");
+        assert_eq!(week(&mut st, "idle", 3.0, 120), None, "and again, unchanged");
+        assert_eq!(week(&mut st, "busy", 34.0, 130), Some((34.0, None)));
+        assert_eq!(week(&mut st, "busy", 34.0, 140), Some((34.0, None)), "the same figure again still says it's current");
+        // A small drop from a terminal whose numbers moved is no raise.
+        assert_eq!(week(&mut st, "busy", 30.0, 150), None);
+        assert_eq!(st["current"]["weekly"]["used_percent"], 34.0);
+    }
+
+    #[test]
+    fn a_limit_raised_mid_week_is_recognised_and_old_figures_stay_out() {
+        // As seen 2026-12-18: the admin's grant took the week from 100% used
+        // to 20% with the same reset; idle terminals kept sending 70 and 99.
+        let mut st = Value::Null;
+        week(&mut st, "a", 99.0, 100);
+        week(&mut st, "a", 100.0, 200);
+        assert_eq!(week(&mut st, "b", 70.0, 210), None);
+        assert_eq!(week(&mut st, "a", 20.0, 300), Some((20.0, Some(300))), "a's numbers moved: the limit grew");
+        assert_eq!(week(&mut st, "b", 70.0, 310), None, "b still has its figure from before");
+        assert_eq!(week(&mut st, "c", 99.0, 320), None, "a terminal not heard from before can't say more is used now");
+        assert_eq!(week(&mut st, "a", 22.0, 400), Some((22.0, Some(300))), "usage goes on from the raise");
+        assert_eq!(week(&mut st, "b", 23.0, 500), Some((23.0, Some(300))), "b made a call since: its numbers moved");
+        // The next week starts over, without the raise.
+        let next = settle(&mut st, Some("a"), None, win(1.0, WEEK_END + 7 * 86400), 600).unwrap().1.unwrap();
+        assert_eq!(next["used_percent"], 1.0);
+        assert!(next.get("raised_at").is_none());
+    }
+
+    #[test]
+    fn a_much_lower_figure_from_a_terminal_not_heard_before_is_no_raise() {
+        let mut st = Value::Null;
+        week(&mut st, "a", 100.0, 100);
+        assert_eq!(week(&mut st, "new", 20.0, 200), None);
+        // Without a session id (an older Claude Code), the same.
+        assert!(settle(&mut st, None, None, win(20.0, WEEK_END), 210).is_none());
+        assert_eq!(st["current"]["weekly"]["used_percent"], 100.0);
+    }
+
+    #[test]
+    fn the_status_line_saves_only_new_figures_and_remembers_terminals_by_a_hash() {
+        let home = temp_home();
+        let dir = default_claude_dir(&home);
+        std::fs::write(home.join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"me@x.test"}}"#).unwrap();
+        let input = |sid: &str, week: f64| {
+            format!(r#"{{"session_id":"{sid}","rate_limits":{{"five_hour":{{"used_percentage":5,"resets_at":4102400000}},"seven_day":{{"used_percentage":{week},"resets_at":4102444800}}}}}}"#)
+        };
+        let latest = home.join(".tknview/latest").join(format!("claude-{}.json", account_key("me@x.test")));
+        statusline(&home, &dir, false, &input("session-one", 40.0), false);
+        statusline(&home, &dir, false, &input("session-two", 10.0), false);
+        let saved: Value = serde_json::from_str(&read(&latest)).unwrap();
+        assert_eq!(saved["weekly"]["used_percent"], 40.0, "the idle terminal's 10% wasn't saved");
+        let terminals = read(&home.join(".tknview/terminals").join(format!("claude-{}.json", account_key("me@x.test"))));
+        assert!(!terminals.contains("session-one"), "session ids are kept only as a hash");
         let _ = std::fs::remove_dir_all(home);
     }
 

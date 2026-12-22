@@ -9,6 +9,10 @@ pub struct Window {
     /// Percent LEFT (0..=100). Displays show remaining, not used.
     pub left: f64,
     pub resets_at: Option<DateTime<Utc>>,
+    /// The limit grew inside this window (an admin's grant or a plan
+    /// change): usage dropped with the reset time unchanged, at this time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raised_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,7 +63,7 @@ pub struct AccountUsage {
 /// is used up. One monthly budget shared by both windows, in money, on its
 /// own clock. Each display decides how to draw it (the panel: on the bar of
 /// a used-up window).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Extra {
     /// Turned on for the account. Readings say "off" too, so a newer "off"
     /// replaces an older "on"; the snapshot only carries it when on.
@@ -77,6 +81,14 @@ pub struct Extra {
     /// The cap is reached: no extra usage until it resets.
     #[serde(default)]
     pub limit_reached: bool,
+    /// Estimates for showing the money another way, learned from the
+    /// account's own use on the computer that has its logs (`stats`):
+    /// percentage points of the weekly limit a dollar of use moves...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week_points_per_dollar: Option<f64>,
+    /// ...and tokens per dollar (all of them, re-read context included).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_dollar: Option<f64>,
 }
 
 impl Extra {
@@ -95,6 +107,8 @@ impl Extra {
             limit: money(self.limit).filter(|l| *l > 0.0),
             used_percent: self.used_percent.filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 100.0)),
             limit_reached: self.limit_reached,
+            week_points_per_dollar: self.week_points_per_dollar.filter(|v| v.is_finite() && *v > 0.0 && *v <= 100.0),
+            tokens_per_dollar: self.tokens_per_dollar.filter(|v| v.is_finite() && *v > 0.0 && *v < 1e9),
         })
     }
 }
@@ -153,6 +167,9 @@ pub struct Snapshot {
     /// the numbers shown are the last ones it had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<String>,
+    /// How displays show Claude's extra usage: "money", "percent" or
+    /// "tokens" (the last two are estimates where there's no cap).
+    pub extra_display: String,
 }
 
 /// Convert a provider's "percent used" into our "percent left".

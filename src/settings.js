@@ -249,6 +249,11 @@ function render() {
   document.getElementById("sync-order").checked = view.sync_order;
   document.getElementById("sync-titles").checked = view.sync_titles;
   document.getElementById("model-titles").checked = view.model_titles;
+  for (const b of document.querySelectorAll("#extra-display button")) {
+    const on = b.dataset.mode === (view.extra_display || "money");
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-checked", on ? "true" : "false");
+  }
   // The number next to the icon is macOS only; the Windows tray shows just the icon.
   document.getElementById("menubar-group").hidden = !navigator.userAgent.includes("Mac");
   const mb = document.getElementById("menu-bar-account");
@@ -548,6 +553,10 @@ function init() {
   document.getElementById("sync-titles").addEventListener("change", sync);
   document.getElementById("model-titles").addEventListener("change", (e) => act("set_model_titles", { on: e.target.checked }));
   document.getElementById("menu-bar-account").addEventListener("change", (e) => act("set_menu_bar_account", { account: e.target.value }));
+  document.getElementById("extra-display").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-mode]");
+    if (b && !b.classList.contains("on")) act("set_extra_display", { mode: b.dataset.mode });
+  });
 
   document.getElementById("sync").addEventListener("click", async (e) => {
     const b = e.target.closest("button");
@@ -677,6 +686,7 @@ const sample = {
   sync_titles: true,
   model_titles: false,
   menu_bar_account: "",
+  extra_display: "money",
   relay_on: true,
   max_label: 12,
   sync: {
@@ -725,6 +735,7 @@ function previewCall(cmd, args) {
   if (cmd === "set_device_name") sample.device_name = args.name.trim();
   if (cmd === "set_model_titles") sample.model_titles = args.on;
   if (cmd === "set_menu_bar_account") sample.menu_bar_account = args.account;
+  if (cmd === "set_extra_display") sample.extra_display = args.mode;
   if (cmd === "set_spend_limit") {
     if (args.limit) sample.spend_limits[args.account] = args.limit;
     else delete sample.spend_limits[args.account];

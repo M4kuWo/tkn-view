@@ -151,6 +151,54 @@
 .chart .planmark line { stroke: #c9ccd3; stroke-dasharray: 3 3; }
 .chart .planmark text { fill: var(--text); font-weight: 700; }
 
+/* The account in the title switches to another one */
+.who-wrap { position: relative; display: inline-flex; }
+.stats .titlebar .who-title.switch {
+  margin-left: 10px; padding: 2px 6px 2px 10px; border-radius: 7px; border-left: 1px solid #353a45;
+  background: transparent; color: var(--text); font-weight: 700; font-size: 14px; gap: 6px;
+}
+.stats .titlebar .who-title.switch:hover { background: #252932; }
+.who-title.switch > svg:last-child { width: 12px; height: 12px; fill: none; stroke: var(--muted); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.acct-menu { position: absolute; left: 10px; top: calc(100% + 4px); z-index: 8; display: flex; flex-direction: column; min-width: 170px; padding: 4px;
+  background: #23272f; border: 1px solid #353a45; border-radius: 10px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
+.stats .acct-menu button { display: flex; align-items: center; gap: 8px; text-align: left; padding: 6px 10px; border-radius: 7px; background: transparent; color: var(--text); font-size: 13px; font-weight: 600; }
+.stats .acct-menu button:hover, .stats .acct-menu button.on { background: #2f343e; }
+.acct-menu svg { width: 16px; height: 16px; display: block; flex-shrink: 0; }
+.titlebar #export { margin-left: auto; margin-right: 2px; }
+.titlebar #export[hidden] { display: none; }
+.titlebar #export svg { fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.titlebar #export + #close { margin-left: 0; }
+.titlebar .back { margin: 0 4px 0 -4px; }
+.titlebar .back svg { fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Export report */
+.pills { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+.stats .pills button, .stats .presets button { padding: 4px 9px; border-radius: 8px; background: #23272f; font-size: 12px; }
+.stats .pills button.on, .stats .presets button.on { background: #3a404b; color: var(--text); }
+.presets { display: flex; gap: 4px; margin-bottom: 4px; }
+.dates { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); font-weight: 600; }
+.dates label { display: flex; align-items: center; gap: 6px; }
+.dates input[type="date"] { background: #0d0f13; color: var(--text); border: 1px solid #353a45; border-radius: 8px; padding: 4px 6px; font: inherit; color-scheme: dark; }
+.fmt { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; background: #0d0f13; border-radius: 10px; padding: 3px; }
+.stats .fmt button { background: transparent; padding: 6px 4px; border-radius: 8px; display: flex; flex-direction: column; align-items: center; gap: 1px; }
+.stats .fmt button small { font-size: 10.5px; font-weight: 600; color: var(--muted); }
+.stats .fmt button.on { background: #2f343e; color: var(--text); }
+.sub-checks { margin-left: 25px; }
+.row3 { display: flex; flex-wrap: wrap; gap: 0 16px; }
+.sect { font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin: 10px 0 2px; }
+.check .acc-logo svg { width: 16px; height: 16px; display: block; }
+.check .muted { color: var(--muted); font-weight: 500; }
+.proj-row { display: flex; align-items: center; gap: 10px; font-size: 13px; font-weight: 600; padding: 4px 0; }
+.proj-row span { margin-right: auto; }
+.stats button.link { background: transparent; padding: 0; color: var(--muted); font-size: 12px; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+.stats button.link:hover { color: var(--text); background: transparent; }
+.proj-list { margin: 0 0 6px 4px; max-height: 180px; overflow-y: auto; }
+.go { display: flex; align-items: center; gap: 10px; margin: 6px 4px 10px; }
+.stats .go .primary { background: var(--green); color: var(--bg); padding: 8px 18px; font-weight: 800; border-radius: 10px; flex-shrink: 0; }
+.stats .go .primary:hover:not(:disabled) { background: #7af5ab; color: var(--bg); }
+.go .hint, .go .error { margin: 0; }
+.hint.ok { color: var(--text); }
+
 /* Heads-ups that a provider change may be spoiling the numbers. */
 .notices { display: flex; flex-direction: column; gap: 6px; }
 .notice {

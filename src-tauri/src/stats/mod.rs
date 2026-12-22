@@ -11,6 +11,8 @@ pub mod health;
 pub mod limits;
 pub mod namer;
 pub mod prices;
+pub mod report;
+pub mod report_files;
 pub mod project;
 pub mod scan;
 pub mod shares;
@@ -620,6 +622,7 @@ mod tests {
         v1.limits.observations.push(limits::Observation {
             provider: "claude".into(), account: "a1".into(), window: limits::Window::Weekly, used_percent: 5.0,
             resets_at: None, at: t("2026-12-13T10:00:00Z"), source: "statusline".into(), session: String::new(), plan: None,
+            raised_at: None,
         });
         std::fs::write(&path, serde_json::to_string(&v1).unwrap()).unwrap();
         let Loaded::Ok(upgraded) = StatsFile::load(&path) else { panic!() };

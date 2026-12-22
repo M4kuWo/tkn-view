@@ -59,7 +59,7 @@ mod tests {
     use crate::model::Window;
 
     fn acc(id: &str, session: Option<f64>, weekly: Option<f64>) -> AccountUsage {
-        let w = |left| Window { left, resets_at: None };
+        let w = |left| Window { left, resets_at: None, raised_at: None };
         AccountUsage {
             id: id.into(),
             label: id.to_uppercase(),
@@ -88,6 +88,7 @@ mod tests {
             sync_error: None,
             device_name: None,
             paused: None,
+            extra_display: "money".into(),
         }
     }
 

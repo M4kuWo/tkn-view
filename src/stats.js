@@ -17,6 +17,7 @@ const ICON = {
   chevron: `<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>`,
   down: `<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>`,
   left: `<svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>`,
+  export: `<svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 19h14"/></svg>`,
 };
 
 const SHORT = [
@@ -52,6 +53,10 @@ let measure = localStorage.getItem("stats-measure") || "percent";
 let back = 0;
 let reply = null;
 let menuOpen = false;
+// The account switch in the title (user 2026-12-19).
+let switchOpen = false;
+// "stats" or "export" (the Export report screen).
+let screen = "stats";
 const open = new Set(); // project ids whose sessions are shown
 let shown = false;
 
@@ -454,7 +459,8 @@ function render() {
   banner.textContent = reply?.problem || "";
   const acct = reply?.account;
   document.getElementById("panel").dataset.provider = acct?.provider || "";
-  document.getElementById("title").innerHTML = `${TKN_LOGO}<span class="sep">Stats</span>${acct ? `<span class="who-title">${LOGOS[acct.provider] || ""}<span>${esc(acct.label)}</span></span>` : ""}`;
+  titleBar(acct);
+  if (screen === "export" && acct) return renderExport();
   if (!acct) {
     body.innerHTML = `<section class="group"><p class="hint">Click an account's card to see where its usage went.</p></section>`;
     return fit();
@@ -497,6 +503,341 @@ function render() {
     <p class="hint stats-foot">From ${esc(tool)}'s logs on ${v.computers.length > 1 ? "your computers" : "this computer"}.${v.measure === "percent" ? " A share is the rise in the limit between two readings, split over the replies made between them." : ""}${v.measure === "cost" ? " Cost is an estimate at API list prices; your subscription doesn't bill per token." : ""}${v.plans?.length ? " After a plan change, a percent is of a different limit." : ""}${old}${reply.sample ? " Sample numbers." : ""}</p>
     ${unmatched}`;
   fit();
+}
+
+// The title: TKN View | Stats | the account, which switches to another one
+// when there are others.
+function titleBar(acct) {
+  const others = (reply?.accounts || []).length > 1;
+  const name = acct ? `${LOGOS[acct.provider] || ""}<span>${esc(acct.label)}</span>` : "";
+  let who = "";
+  if (acct && screen === "export") {
+    who = "";
+  } else if (acct && others) {
+    const menu = switchOpen
+      ? `<div class="menu acct-menu" role="menu">${reply.accounts
+          .map((a) => `<button role="menuitemradio" aria-checked="${a.id === acct.id}" class="${a.id === acct.id ? "on" : ""}" data-account="${esc(a.id)}">${LOGOS[a.provider] || ""}<span>${esc(a.label)}</span></button>`)
+          .join("")}</div>`
+      : "";
+    who = `<span class="who-wrap"><button class="who-title switch" id="switch" title="Switch account" aria-haspopup="menu" aria-expanded="${switchOpen}">${name}${ICON.down}</button>${menu}</span>`;
+  } else if (acct) {
+    who = `<span class="who-title">${name}</span>`;
+  }
+  const title = document.getElementById("title");
+  title.innerHTML = screen === "export" && acct
+    ? `<button class="icon back" id="back" title="Back to Stats">${ICON.left}</button><span>Export report</span>`
+    : `${TKN_LOGO}<span class="sep">Stats</span>${who}`;
+  const exp = document.getElementById("export");
+  exp.hidden = !acct || screen === "export";
+}
+
+// ------------------------------------------------------------ export a report
+// One account or several, any dates, PDF / Excel / CSV, and what goes in
+// (user 2026-12-19). The app makes the file (`export_report`).
+
+const PERIODS = [
+  { id: "week", short: "This week" },
+  { id: "lastweek", short: "Last week" },
+  { id: "30d", short: "Last 30 days" },
+  { id: "month", short: "This month" },
+  { id: "lastmonth", short: "Last month" },
+];
+const FORMATS = [
+  { id: "pdf", short: "PDF", sub: "to read or send" },
+  { id: "xlsx", short: "Excel", sub: "one sheet a part" },
+  { id: "csv", short: "CSV", sub: "one table" },
+];
+const ALL_PARTS = { summary: true, weeks: true, days: true, projects: true, sessions: true, models: true, efforts: true, computers: true };
+const PRESETS = {
+  everything: { parts: ALL_PARTS, numbers: { percent: true, cost: true, tokens: true }, no_titles: false },
+  work: {
+    parts: { summary: true, weeks: true, days: false, projects: true, sessions: false, models: false, efforts: false, computers: false },
+    numbers: { percent: true, cost: true, tokens: false },
+    no_titles: true,
+  },
+};
+const PART_NAMES = [
+  ["summary", "Summary"],
+  ["weeks", "Limits, week by week", "when it ran out, what was used past it"],
+  ["days", "By day"],
+  ["projects", "Projects"],
+];
+const SPLIT_NAMES = [["models", "Models"], ["efforts", "Effort"], ["computers", "Computers"]];
+const NUMBER_NAMES = [["percent", "% of the limit"], ["cost", "List price"], ["tokens", "Tokens"]];
+
+function defaultExport() {
+  return { period: "month", from: "", to: "", format: "pdf", preset: "everything", ...JSON.parse(JSON.stringify(PRESETS.everything)), hide_names: false };
+}
+let exp = { ...defaultExport(), ...(JSON.parse(localStorage.getItem("stats-export") || "null") || {}) };
+// Per visit: the accounts (the one shown), the projects chosen (all).
+let expAccounts = [];
+let expProjects = null;
+let choosing = false;
+let outline = null;
+let expState = {};
+
+function saveExport() {
+  localStorage.setItem("stats-export", JSON.stringify(exp));
+}
+
+function ymd(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+// The local dates of a period, both included.
+function periodDates(id) {
+  const t = new Date();
+  t.setHours(12, 0, 0, 0);
+  const add = (d, n) => {
+    const x = new Date(d);
+    x.setDate(x.getDate() + n);
+    return x;
+  };
+  const monday = add(t, -((t.getDay() + 6) % 7));
+  switch (id) {
+    case "week":
+      return [ymd(monday), ymd(t)];
+    case "lastweek":
+      return [ymd(add(monday, -7)), ymd(add(monday, -1))];
+    case "30d":
+      return [ymd(add(t, -29)), ymd(t)];
+    case "lastmonth":
+      return [ymd(new Date(t.getFullYear(), t.getMonth() - 1, 1)), ymd(new Date(t.getFullYear(), t.getMonth(), 0))];
+    default:
+      return [ymd(new Date(t.getFullYear(), t.getMonth(), 1)), ymd(t)];
+  }
+}
+
+function openExport() {
+  screen = "export";
+  switchOpen = false;
+  menuOpen = false;
+  expAccounts = reply?.account ? [reply.account.id] : [];
+  expProjects = null;
+  choosing = false;
+  expState = {};
+  if (exp.period !== "custom" || !exp.from || !exp.to) [exp.from, exp.to] = periodDates(exp.period === "custom" ? "month" : exp.period);
+  loadOutline();
+  render();
+}
+
+let outlineAsked = 0;
+async function loadOutline() {
+  const me = ++outlineAsked;
+  if (!expAccounts.length || !exp.from || !exp.to || exp.to < exp.from) {
+    outline = null;
+    return renderExport();
+  }
+  try {
+    const o = await call("report_outline", { accounts: expAccounts, from: exp.from, to: exp.to });
+    if (me !== outlineAsked) return;
+    outline = o;
+    // Chosen projects that aren't in these dates any more drop out.
+    if (expProjects) {
+      const ids = new Set(o.projects.map((p) => p.id));
+      expProjects = expProjects.filter((id) => ids.has(id));
+      if (!expProjects.length) expProjects = null;
+    }
+  } catch (e) {
+    if (me !== outlineAsked) return;
+    outline = { error: String(e) };
+  }
+  renderExport();
+}
+
+function exportRequest() {
+  return {
+    accounts: expAccounts,
+    from: exp.from,
+    to: exp.to,
+    format: exp.format,
+    parts: exp.parts,
+    numbers: exp.numbers,
+    projects: expProjects,
+    hide_names: exp.hide_names,
+    no_titles: exp.no_titles,
+  };
+}
+
+// Why Export can't run yet (or "").
+function exportBlocked() {
+  if (!expAccounts.length) return "Choose at least one account.";
+  if (!exp.from || !exp.to) return "Choose the first and last day.";
+  if (exp.to < exp.from) return "The last day is before the first.";
+  if (!Object.values(exp.numbers).some(Boolean)) return "Choose at least one kind of number.";
+  if (exp.format !== "csv" && !Object.entries(exp.parts).some(([k, v]) => v && k !== "sessions")) return "Choose at least one part to put in.";
+  return "";
+}
+
+function check(attr, key, on, label, extra = "", disabled = false) {
+  return `<label class="check"><input type="checkbox" ${attr}="${esc(key)}" ${on ? "checked" : ""} ${disabled ? "disabled" : ""} /><span class="box"></span>${label}${extra}</label>`;
+}
+
+function outlineHint() {
+  if (!outline) return "";
+  if (outline.error) return `<p class="hint warn">${esc(outline.error)}</p>`;
+  const w = outline.weeks;
+  const weeks = w ? `${w} weekly ${w === 1 ? "window" : "windows"}.` : "No readings of the weekly limit in these dates.";
+  const before = outline.before ? " The first began before the first day: it's shown in full, marked." : "";
+  const none = outline.replies ? "" : " No replies in these dates.";
+  return `<p class="hint" id="exp-outline">${esc(weeks + before + none)}</p>`;
+}
+
+function projectsRow() {
+  const list = outline?.projects || [];
+  if (!list.length) return "";
+  const chosen = expProjects ? expProjects.length : list.length;
+  const head = `<div class="proj-row"><span>Projects: ${expProjects ? `${chosen} of ${list.length}` : `all ${list.length}`}</span>
+    ${expProjects ? `<button class="link" id="exp-all">All</button>` : ""}
+    <button class="link" id="exp-choose" aria-expanded="${choosing}">${choosing ? "Done" : "Choose…"}</button></div>`;
+  if (!choosing) return head;
+  const on = (id) => !expProjects || expProjects.includes(id);
+  return `${head}<div class="proj-list">${list
+    .map((p) => check("data-exp-project", p.id, on(p.id), esc(p.label), p.account ? ` <span class="muted">· ${esc(p.account)}</span>` : ""))
+    .join("")}</div>`;
+}
+
+function statusLine() {
+  if (expState.busy) return `<p class="hint reading" id="exp-status">Making the report…</p>`;
+  if (expState.error) return `<p class="error" id="exp-status">${esc(expState.error)}</p>`;
+  if (expState.done?.print_window) return `<p class="hint" id="exp-status">In the print window, choose Save as PDF.</p>`;
+  if (expState.done) return `<p class="hint ok" id="exp-status">Saved “${esc(expState.done.name)}”. <button class="link" id="exp-show">Show in folder</button></p>`;
+  return `<p class="hint" id="exp-status">You pick where it's saved. Nothing is sent anywhere.</p>`;
+}
+
+function renderExport() {
+  if (screen !== "export") return;
+  const body = document.getElementById("body");
+  const accounts = reply?.accounts || [];
+  const csv = exp.format === "csv";
+  const blocked = exportBlocked();
+  body.innerHTML = `
+    <section class="group" id="exp-accounts">
+      <h2>Accounts</h2>
+      ${accounts.map((a) => check("data-exp-account", a.id, expAccounts.includes(a.id), `<span class="acc-logo">${LOGOS[a.provider] || ""}</span>${esc(a.label)}`)).join("")}
+    </section>
+    <section class="group" id="exp-period">
+      <h2>Period</h2>
+      <div class="pills">${PERIODS.map((p) => `<button class="${exp.period === p.id ? "on" : ""}" data-period="${p.id}">${p.short}</button>`).join("")}</div>
+      <div class="dates"><label>From <input type="date" id="exp-from" value="${esc(exp.from)}" /></label><label>to <input type="date" id="exp-to" value="${esc(exp.to)}" /></label></div>
+      ${outlineHint()}
+    </section>
+    <section class="group">
+      <h2>Format</h2>
+      <div class="fmt" role="radiogroup">${FORMATS.map((f) => `<button role="radio" aria-checked="${exp.format === f.id}" class="${exp.format === f.id ? "on" : ""}" data-format="${f.id}">${f.short}<small>${f.sub}</small></button>`).join("")}</div>
+    </section>
+    <section class="group" id="exp-parts">
+      <h2>What goes in</h2>
+      <div class="presets">${[["everything", "Everything"], ["work", "Short, for work"], ["custom", "Custom"]]
+        .map(([id, name]) => `<button class="${exp.preset === id ? "on" : ""}" data-preset="${id}" ${csv ? "disabled" : ""}>${name}</button>`)
+        .join("")}</div>
+      ${PART_NAMES.map(([k, name, sub]) => check("data-exp-part", k, exp.parts[k], name, sub ? ` <span class="muted">· ${sub}</span>` : "", csv)).join("")}
+      <div class="sub-checks">${check("data-exp-part", "sessions", exp.parts.sessions, "with their sessions", "", csv || !exp.parts.projects)}</div>
+      <div class="row3">${SPLIT_NAMES.map(([k, name]) => check("data-exp-part", k, exp.parts[k], name, "", csv)).join("")}</div>
+      ${csv ? `<p class="hint">A CSV is one table: a row per day, project, model, effort and computer.</p>` : ""}
+      <div class="sect">Numbers</div>
+      <div class="row3">${NUMBER_NAMES.map(([k, name]) => check("data-exp-number", k, exp.numbers[k], name)).join("")}</div>
+    </section>
+    <section class="group" id="exp-privacy">
+      <h2>Privacy</h2>
+      ${projectsRow()}
+      ${check("data-exp-flag", "hide_names", exp.hide_names, "Hide project names", ` <span class="muted">(Project A, B…)</span>`)}
+      ${check("data-exp-flag", "no_titles", exp.no_titles, "Leave out session titles")}
+    </section>
+    <div class="go">
+      <button class="primary" id="do-export" ${blocked || expState.busy ? "disabled" : ""}>Export…</button>
+      ${blocked ? `<p class="hint warn" id="exp-status">${esc(blocked)}</p>` : statusLine()}
+    </div>`;
+  fit();
+}
+
+async function doExport() {
+  if (exportBlocked() || expState.busy) return;
+  expState = { busy: true };
+  renderExport();
+  try {
+    const r = await call("export_report", { request: exportRequest() });
+    expState = r ? { done: r } : {};
+  } catch (e) {
+    expState = { error: String(e) };
+  }
+  renderExport();
+}
+
+// A change on the export screen (a click or a box ticked).
+function exportClick(e) {
+  const t = e.target;
+  if (t.closest("#do-export")) return doExport();
+  if (t.closest("#exp-show")) return call("show_export").catch((err) => ((expState = { error: String(err) }), renderExport()));
+  const per = t.closest("[data-period]");
+  if (per) {
+    exp.period = per.dataset.period;
+    [exp.from, exp.to] = periodDates(exp.period);
+    saveExport();
+    expState = {};
+    return loadOutline();
+  }
+  const f = t.closest("[data-format]");
+  if (f) {
+    exp.format = f.dataset.format;
+    saveExport();
+    expState = {};
+    return renderExport();
+  }
+  const pre = t.closest("[data-preset]");
+  if (pre && !pre.disabled) {
+    exp.preset = pre.dataset.preset;
+    if (PRESETS[exp.preset]) Object.assign(exp, JSON.parse(JSON.stringify(PRESETS[exp.preset])));
+    saveExport();
+    return renderExport();
+  }
+  if (t.closest("#exp-choose")) {
+    choosing = !choosing;
+    return renderExport();
+  }
+  if (t.closest("#exp-all")) {
+    expProjects = null;
+    return renderExport();
+  }
+}
+
+function exportChange(e) {
+  const t = e.target;
+  if (t.id === "exp-from" || t.id === "exp-to") {
+    exp[t.id === "exp-from" ? "from" : "to"] = t.value;
+    exp.period = "custom";
+    saveExport();
+    expState = {};
+    return loadOutline();
+  }
+  if (t.dataset.expAccount) {
+    const id = t.dataset.expAccount;
+    expAccounts = t.checked ? [...new Set([...expAccounts, id])] : expAccounts.filter((x) => x !== id);
+    // (In the cards' order.)
+    expAccounts = (reply?.accounts || []).map((a) => a.id).filter((x) => expAccounts.includes(x));
+    expProjects = null;
+    return loadOutline();
+  }
+  if (t.dataset.expPart) {
+    exp.parts = { ...exp.parts, [t.dataset.expPart]: t.checked };
+    exp.preset = "custom";
+  } else if (t.dataset.expNumber) {
+    exp.numbers = { ...exp.numbers, [t.dataset.expNumber]: t.checked };
+    exp.preset = "custom";
+  } else if (t.dataset.expFlag) {
+    exp[t.dataset.expFlag] = t.checked;
+    if (t.dataset.expFlag === "no_titles") exp.preset = "custom";
+  } else if (t.dataset.expProject) {
+    const all = (outline?.projects || []).map((p) => p.id);
+    const now = new Set(expProjects || all);
+    t.checked ? now.add(t.dataset.expProject) : now.delete(t.dataset.expProject);
+    expProjects = now.size === all.length ? null : all.filter((id) => now.has(id));
+  } else {
+    return;
+  }
+  saveExport();
+  expState = {};
+  renderExport();
 }
 
 // Give the native window its one size (shorter on a small screen), then
@@ -553,18 +894,53 @@ function choose(id) {
 
 function init() {
   document.getElementById("close").innerHTML = ICON.close;
+  document.getElementById("export").innerHTML = ICON.export;
   const close = () => (T ? T.window.getCurrentWindow().close() : null);
   document.getElementById("close").addEventListener("click", close);
+  document.getElementById("export").addEventListener("click", openExport);
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (menuOpen) {
+    if (menuOpen || switchOpen) {
       menuOpen = false;
+      switchOpen = false;
+      return render();
+    }
+    if (screen === "export") {
+      screen = "stats";
       return render();
     }
     close();
   });
+  document.getElementById("title").addEventListener("click", (e) => {
+    if (e.target.closest("#back")) {
+      screen = "stats";
+      return render();
+    }
+    const pick = e.target.closest("[data-account]");
+    if (pick) {
+      switchOpen = false;
+      render();
+      if (pick.dataset.account === reply?.account?.id) return;
+      // The app shows that account and says so (stats-target).
+      return call("open_stats", { account: pick.dataset.account }).then(() => (T ? null : load()));
+    }
+    if (e.target.closest("#switch")) {
+      switchOpen = !switchOpen;
+      return render();
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (switchOpen && !e.target.closest(".who-wrap")) {
+      switchOpen = false;
+      render();
+    }
+  });
   const body = document.getElementById("body");
+  body.addEventListener("change", (e) => {
+    if (screen === "export") exportChange(e);
+  });
   body.addEventListener("click", (e) => {
+    if (screen === "export") return exportClick(e);
     if (e.target.closest("#more")) {
       menuOpen = !menuOpen;
       return render();
@@ -621,6 +997,8 @@ function init() {
     T.event.listen("stats-target", () => {
       open.clear();
       back = 0;
+      screen = "stats";
+      switchOpen = false;
       load();
     });
   } else {
@@ -632,7 +1010,27 @@ function init() {
 // ---------------------------------------------------------------- preview
 // Opening stats.html in a browser: sample numbers, no app.
 
+let previewAccount = "a";
+const PREVIEW_ACCOUNTS = [
+  { id: "a", label: "Work", provider: "claude" },
+  { id: "p", label: "Personal", provider: "claude" },
+  { id: "c", label: "Codex", provider: "codex" },
+];
+
 function previewCall(cmd, args) {
+  if (cmd === "open_stats") {
+    previewAccount = args.account;
+    return null;
+  }
+  if (cmd === "report_outline") {
+    return {
+      projects: ["invoice-api", "customer-portal", "home-automation", "dotfiles"].map((label) => ({ id: label, label, account: args.accounts.length > 1 ? "Work" : null })),
+      weeks: 3,
+      before: true,
+      replies: 5410,
+    };
+  }
+  if (cmd === "export_report") return { name: `TKN View report - Work - ${args.request.from} to ${args.request.to}.${args.request.format}`, print_window: false };
   if (cmd !== "get_stats") return null;
   // One developer's "Work" Claude account (Max plan), the same account as
   // the panel's preview: 62% of the week used, 38% of the 5-hour window.
@@ -694,7 +1092,8 @@ function previewCall(cmd, args) {
   });
   const tail = (list) => list.map(([name, share]) => ({ name, total: tot(share, share / projShare) }));
   return {
-    account: { id: "a", label: "Work", provider: "claude" },
+    account: PREVIEW_ACCOUNTS.find((a) => a.id === previewAccount),
+    accounts: PREVIEW_ACCOUNTS,
     scanned_at: new Date(now).toISOString(),
     problem: null,
     sample: true,

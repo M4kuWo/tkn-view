@@ -135,6 +135,23 @@ test.describe("settings", () => {
     await expect(page.locator("#model-titles")).toBeChecked();
   });
 
+  test("extra usage: money by default; percent or tokens can be picked", async ({ page }) => {
+    const seg = page.locator("#extra-display button");
+    await expect(seg).toHaveText(["Money", "Percent", "Tokens"]);
+    await expect(page.locator("#extra-display button.on")).toHaveText("Money");
+    await expect(page.locator("#extra-group .hint")).toContainText("Tokens are always an estimate");
+    await seg.nth(1).click();
+    expect((await calls(page, "set_extra_display")).at(-1).args).toEqual({ mode: "percent" });
+    await expect(page.locator("#extra-display button.on")).toHaveText("Percent");
+    await expect(seg.nth(1)).toHaveAttribute("aria-checked", "true");
+    await seg.nth(2).click();
+    expect((await calls(page, "set_extra_display")).at(-1).args).toEqual({ mode: "tokens" });
+    // Picking the one already chosen sends nothing.
+    const n = (await calls(page, "set_extra_display")).length;
+    await page.locator("#extra-display button.on").click();
+    expect((await calls(page, "set_extra_display")).length).toBe(n);
+  });
+
   test("computer name: type and press Enter", async ({ page }) => {
     await page.fill("#device-name", "Home PC");
     await page.press("#device-name", "Enter");
@@ -550,6 +567,19 @@ test.describe("menu bar (macOS)", () => {
     expect((await calls(page, "set_menu_bar_account")).at(-1).args).toEqual({ account: "b" });
     await mb.selectOption("*");
     expect((await calls(page, "set_menu_bar_account")).at(-1).args).toEqual({ account: "*" });
+  });
+
+  test("the drop-down is dark like the text fields, not the system's white one", async ({ page }) => {
+    const look = await page.locator("#menu-bar-account").evaluate((el) => {
+      const s = getComputedStyle(el);
+      return { bg: s.backgroundColor, color: s.color, appearance: s.appearance };
+    });
+    expect(look.appearance).toBe("none");
+    expect(look.bg).toBe("rgb(13, 15, 19)"); // #0d0f13, the text fields' background
+    const [r, g, b] = look.color.match(/\d+/g).map(Number);
+    expect(r + g + b).toBeGreaterThan(600); // light text
+    await page.locator("#menubar-group").scrollIntoViewIfNeeded();
+    await shot(page, "settings-menu-bar-select");
   });
 });
 

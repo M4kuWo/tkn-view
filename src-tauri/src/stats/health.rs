@@ -128,6 +128,7 @@ mod tests {
             source: source.into(),
             session: String::new(),
             plan: None,
+            raised_at: None,
         });
     }
 

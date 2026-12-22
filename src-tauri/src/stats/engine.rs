@@ -195,6 +195,28 @@ impl Engine {
         view::build(&f.stats, &f.limits, q)
     }
 
+    /// What this account's use says about showing its extra-usage money
+    /// another way: (weekly points per dollar, tokens per dollar).
+    pub fn estimates(&self, provider: &str, account: &str, now: DateTime<Utc>) -> (Option<f64>, Option<f64>) {
+        let f = self.file.lock().unwrap();
+        (
+            super::shares::week_points_per_dollar(&f.stats, &f.limits, provider, account, now),
+            super::shares::tokens_per_dollar(&f.stats, provider, account, now),
+        )
+    }
+
+    /// A report of some accounts over some dates (`report`).
+    pub fn report(&self, req: &super::report::Request, accounts: &[super::report::Account], ctx: &super::report::Context, sample: bool) -> super::report::Report {
+        let f = self.file.lock().unwrap();
+        super::report::build(&f.stats, &f.limits, req, accounts, ctx, sample)
+    }
+
+    /// What the export screen offers for these accounts and dates.
+    pub fn outline(&self, accounts: &[super::report::Account], ctx: &super::report::Context) -> super::report::Outline {
+        let f = self.file.lock().unwrap();
+        super::report::outline(&f.stats, &f.limits, accounts, ctx)
+    }
+
     /// Heads-ups that a provider change may be spoiling the numbers (`health`).
     pub fn notices(&self, provider: &str, account: &str, me: &str, now: DateTime<Utc>) -> Vec<String> {
         let f = self.file.lock().unwrap();
@@ -259,6 +281,7 @@ mod tests {
             source: "statusline".into(),
             session: String::new(),
             plan: None,
+            raised_at: None,
         }]);
         assert_eq!(again.file.lock().unwrap().limits.observations.len(), 1);
         again.scan(&src, "pc", now, true);

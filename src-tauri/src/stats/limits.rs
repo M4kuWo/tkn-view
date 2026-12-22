@@ -34,6 +34,11 @@ pub struct Observation {
     /// The plan, when the source says (Codex does; Claude's sources don't).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
+    /// The limit grew inside this window at this time (`providers::RAISE_POINTS`):
+    /// the window's usage starts over from this reading, and readings from
+    /// before the raise that arrive later are old.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raised_at: Option<DateTime<Utc>>,
 }
 
 /// One window of one account, kept for good once worked out (`shares`):
@@ -55,7 +60,17 @@ pub struct WindowSummary {
     pub readings: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
+    /// The first reading that found the limit used up (`FULL`). None: it
+    /// never ran out, or the window was summed up before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_at: Option<DateTime<Utc>>,
+    /// When the limit grew inside the window (`providers::RAISE_POINTS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raised_at: Option<DateTime<Utc>>,
 }
+
+/// A reading at least this high means the limit is used up.
+pub const FULL: f64 = 99.5;
 
 fn is_zero(x: &f64) -> bool {
     *x == 0.0
@@ -97,7 +112,7 @@ impl History {
         }
         // (Readings from a log keep their session, which may still be given
         // to an account: those are all kept.)
-        let equal = |x: &Observation| x.used_percent == o.used_percent && x.resets_at == o.resets_at && x.session.is_empty() && o.session.is_empty();
+        let equal = |x: &Observation| x.used_percent == o.used_percent && x.resets_at == o.resets_at && x.raised_at == o.raised_at && x.session.is_empty() && o.session.is_empty();
         let mut mine = self.observations.iter().enumerate().rev().filter(|(_, x)| series(x));
         if let (Some((last, l)), Some((_, before))) = (mine.next(), mine.next()) {
             if l.at < o.at && equal(l) && equal(before) {
@@ -196,6 +211,7 @@ mod tests {
             source: "codex-log".into(),
             session: session.into(),
             plan: None,
+            raised_at: None,
         }
     }
 
@@ -242,7 +258,7 @@ mod tests {
         h.set_window(WindowSummary {
             provider: "codex".into(), account: "a".into(), window: Window::Weekly,
             start: t("2026-10-01T00:00:00Z"), resets_at: t("2026-10-08T00:00:00Z"),
-            used: 40.0, unattributed: 3.0, estimated: 0.0, readings: 9, plan: Some("plus".into()),
+            used: 40.0, unattributed: 3.0, estimated: 0.0, readings: 9, plan: Some("plus".into()), full_at: None, raised_at: None,
         });
         h.prune(t("2027-03-01T00:00:00Z"));
         assert!(h.observations.is_empty());

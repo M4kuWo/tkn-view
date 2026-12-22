@@ -144,6 +144,7 @@ fn sample_readings(f: &mut StatsFile, now: DateTime<Utc>) {
                         source: "demo".into(),
                         session: String::new(),
                         plan: plan.clone(),
+                        raised_at: None,
                     });
                     t += Duration::minutes(15);
                 }

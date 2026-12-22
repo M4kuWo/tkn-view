@@ -18,8 +18,8 @@ pub fn test_reading() -> Option<Reading> {
         email: email.into(),
         source: "test".into(),
         observed_at: now,
-        session: Some(Used { used_percent: used, resets_at: Some(now + Duration::minutes(90)) }),
-        weekly: Some(Used { used_percent: used / 2.0, resets_at: Some(now + Duration::days(3)) }),
+        session: Some(Used { used_percent: used, resets_at: Some(now + Duration::minutes(90)), raised_at: None }),
+        weekly: Some(Used { used_percent: used / 2.0, resets_at: Some(now + Duration::days(3)), raised_at: None }),
         plan: None,
         free_resets: None,
         extra: None,
@@ -37,7 +37,7 @@ fn started() -> chrono::DateTime<Utc> {
 pub fn readings() -> Vec<Reading> {
     let now = Utc::now();
     let start = started();
-    let w = |used: f64, mins: i64| Some(Used { used_percent: used, resets_at: Some(start + Duration::minutes(mins)) });
+    let w = |used: f64, mins: i64| Some(Used { used_percent: used, resets_at: Some(start + Duration::minutes(mins)), raised_at: None });
     // A second apart, so new accounts are added (and named) in a fixed order.
     let r = |i: i64, provider: &str, email: &str, s, wk| Reading {
         provider: provider.into(),
@@ -73,8 +73,8 @@ pub fn extra_reading() -> Reading {
         email: "demo-extra@example.com".into(),
         source: "demo".into(),
         observed_at: Utc::now() - Duration::seconds(3),
-        session: Some(Used { used_percent: 100.0, resets_at: Some(start + Duration::minutes(70)) }),
-        weekly: Some(Used { used_percent: 64.0, resets_at: Some(start + Duration::days(4)) }),
+        session: Some(Used { used_percent: 100.0, resets_at: Some(start + Duration::minutes(70)), raised_at: None }),
+        weekly: Some(Used { used_percent: 64.0, resets_at: Some(start + Duration::days(4)), raised_at: None }),
         plan: None,
         free_resets: None,
         extra: Some(crate::model::Extra {
@@ -84,6 +84,9 @@ pub fn extra_reading() -> Reading {
             limit: None,
             used_percent: None,
             limit_reached: false,
+            // Sample estimates, so every display mode has something to show.
+            week_points_per_dollar: Some(1.2),
+            tokens_per_dollar: Some(800_000.0),
         }),
         remote: None,
     }

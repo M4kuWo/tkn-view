@@ -106,6 +106,9 @@ pub struct Config {
     /// their first prompts (`stats::namer`). Off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub model_titles: bool,
+    /// How the cards show Claude's extra usage: "money" (default),
+    /// "percent" or "tokens" (`EXTRA_DISPLAYS`).
+    pub extra_display: String,
     /// When the user last reordered the cards (unix seconds), on which
     /// computer, and the order itself as set then (ids this computer doesn't
     /// know yet included, so they land in place when they arrive).
@@ -145,6 +148,7 @@ impl Default for Config {
             hide_project_names: false,
             share_session_titles: true,
             model_titles: false,
+            extra_display: "money".into(),
             order_at: 0,
             order_by: String::new(),
             order_ids: vec![],
@@ -156,6 +160,14 @@ impl Default for Config {
 
 /// Longest alias (it has to fit under the icon on the card).
 pub const MAX_LABEL: usize = 12;
+
+/// The ways the cards can show Claude's extra usage.
+pub const EXTRA_DISPLAYS: [&str; 3] = ["money", "percent", "tokens"];
+
+/// A known display mode, or the default (an older or hand-edited config).
+pub fn extra_display(mode: &str) -> &'static str {
+    EXTRA_DISPLAYS.iter().find(|m| **m == mode).copied().unwrap_or("money")
+}
 
 /// Default alias for a new account: "Claude 1", "Claude 2", ... and "GPT",
 /// "GPT 2", ... (the first free one).
@@ -344,6 +356,9 @@ mod tests {
         assert!(!cfg.sync_order);
         assert!(cfg.share_session_titles, "a settings file from before the option shares titles");
         assert!(!cfg.model_titles, "model titles only when asked for");
+        assert_eq!(cfg.extra_display, "money");
+        assert_eq!(extra_display("tokens"), "tokens");
+        assert_eq!(extra_display("bitcoin"), "money", "an unknown mode shows money");
     }
 
     #[test]

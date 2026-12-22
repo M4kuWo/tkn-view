@@ -1,7 +1,7 @@
 {
   "name": "tknview",
   "private": true,
-  "version": "0.1.5",
+  "version": "0.1.6",
   "scripts": {
     "dev": "tauri dev --features dev-app --config src-tauri/tauri.dev-app.conf.json",
     "demo": "cross-env TKN_DEMO=1 tauri dev --features dev-app --config src-tauri/tauri.dev-app.conf.json",

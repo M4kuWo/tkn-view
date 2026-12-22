@@ -36,6 +36,22 @@
     set_pinned: () => null,
     open_settings: () => null,
     open_stats: () => null,
+    report_outline: () => {
+      if (fake.outlineError) throw fake.outlineError;
+      return clone(fake.outline || { projects: [{ id: "p1", label: "app", account: null }, { id: "p2", label: "web", account: null }], weeks: 2, before: true, replies: 40 });
+    },
+    export_report: async ({ request }) => {
+      if (fake.exportDelay) await new Promise((r) => setTimeout(r, fake.exportDelay));
+      if (fake.exportError) throw fake.exportError;
+      if (fake.exportCancel) return null;
+      return { name: `TKN View report.${request.format}`, print_window: !!fake.printWindow };
+    },
+    show_export: () => null,
+    report_data: () => {
+      if (!fake.report) throw "No report is being made";
+      return clone(fake.report);
+    },
+    report_drawn: () => null,
     get_stats: async ({ range }) => {
       if (fake.statsDelayMs && fake.statsDelayMs[range]) await new Promise((r) => setTimeout(r, fake.statsDelayMs[range]));
       if (fake.statsError) throw fake.statsError;
@@ -73,6 +89,10 @@
       else delete fake.settings.spend_limits[account];
     },
     set_model_titles: ({ on }) => Object.assign(fake.settings, { model_titles: on }),
+    set_extra_display: ({ mode }) => {
+      if (!["money", "percent", "tokens"].includes(mode)) throw "Choose money, percent or tokens";
+      fake.settings.extra_display = mode;
+    },
     set_sync: ({ names, order, titles }) => Object.assign(fake.settings, { sync_names: names, sync_order: order, sync_titles: titles }),
     set_device_name: ({ name }) => {
       if (name.includes("@")) throw 'Names can\'t contain "@" (keeps e-mail addresses off the relay)';

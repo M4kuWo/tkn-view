@@ -58,9 +58,11 @@ test("a build without an inbox offers GitHub instead", async ({ page, context })
 });
 
 test("text edited while sending is kept; unchanged text is cleared", async ({ page }) => {
-  await open(page, "feedback.html", { sendDelay: 400 });
+  // (Typing after the send has finished hides "Sent": make sure it's still sending.)
+  await open(page, "feedback.html", { sendDelay: 2000 });
   await page.fill("#message", "First thought");
   await page.click("#send");
+  await expect(page.locator("#send")).toHaveText("Sending…");
   await page.fill("#message", "First thought, and a second one");
   await expect(page.locator("#sent")).toBeVisible();
   await expect(page.locator("#message")).toHaveValue("First thought, and a second one");

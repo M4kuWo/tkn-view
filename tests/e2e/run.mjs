@@ -142,10 +142,18 @@ const lastRefresh = () => run(() => snap && snap.updated_at);
 const switchTo = (handle) => wd("POST", "/window", { handle });
 
 /** Select all and type, as a person would. (WebDriver's "clear" fires a
- *  change event of its own, which saves an empty alias first.) */
+ *  change event of its own, which saves an empty alias first.) A field the
+ *  page redrew between finding and typing is found again: typing replaces
+ *  all of it, so once more is the same. */
 async function type(css, text) {
-  const id = await $(css);
-  await wd("POST", `/element/${id}/value`, { text: `\uE009a\uE000${text}` }); // Ctrl+A, release, text
+  for (let i = 0; ; i++) {
+    const id = await $(css);
+    try {
+      return await wd("POST", `/element/${id}/value`, { text: `\uE009a\uE000${text}` }); // Ctrl+A, release, text
+    } catch (e) {
+      if (i >= 3 || !/stale element/.test(String(e))) throw e;
+    }
+  }
 }
 
 /** Retry `check` until it passes (the app works asynchronously). */
@@ -192,6 +200,8 @@ writeFileSync(
   ].map((r) => JSON.stringify(r)).join("\n") + "\n",
 );
 writeFileSync(codexConfig, 'model = "x"\n');
+const exportsDir = path.join(configDir, "exports");
+mkdirSync(exportsDir, { recursive: true });
 
 // A fake feedback inbox on this computer: the report form posts here
 // (TKN_FEEDBACK_URL; a test run never uses the built-in address).
@@ -232,7 +242,8 @@ before(async () => {
     // WEBVIEW2_USER_DATA_FOLDER: the pages' own storage (Stats remembers
     // its range and measure there) in the test folder, never shared with
     // the installed app or an earlier run.
-    env: { ...process.env, TKN_DEMO: "1", TKN_CONFIG_DIR: configDir, TKN_TEST_UPDATE: "9.0.0", TKN_FEEDBACK_URL: INBOX, WEBVIEW2_USER_DATA_FOLDER: path.join(configDir, "webview") },
+    // TKN_TEST_SAVE_DIR: exported reports go there (no save window to click).
+    env: { ...process.env, TKN_DEMO: "1", TKN_CONFIG_DIR: configDir, TKN_TEST_UPDATE: "9.0.0", TKN_FEEDBACK_URL: INBOX, TKN_TEST_SAVE_DIR: exportsDir, WEBVIEW2_USER_DATA_FOLDER: path.join(configDir, "webview") },
     stdio: ["ignore", "ignore", "inherit"],
   });
   base = `http://127.0.0.1:${PORT}`;
@@ -326,6 +337,63 @@ test("clicking a card opens its stats, read from the logs in this test's own fol
   await click(".prow");
   assert.deepEqual(await run(() => [...document.querySelectorAll(".srow .n")].map((e) => e.textContent)), ["Sample session"]);
   assert.ok(existsSync(path.join(configDir, "stats.json")), "stats saved in the test folder");
+  await click("#close");
+  await eventually(async () => assert.equal((await handles()).length, 1));
+  await switchTo(panel);
+});
+
+test("Stats switches account from its title, and exports a report as CSV, Excel and PDF files", async () => {
+  await switchTo(panel);
+  const id = createHash("sha256").update("claude:demo-one@example.com").digest("hex").slice(0, 12);
+  await click(`.card[data-id="${id}"]`);
+  const h = await eventually(async () => {
+    const all = await handles();
+    assert.equal(all.length, 2, "stats window not open");
+    return all.find((x) => x !== panel);
+  });
+  await switchTo(h);
+  await eventually(async () => assert.equal(await run(() => document.querySelector("#switch")?.textContent), "Claude 1"));
+  // The title lists every account with stats and switches to one.
+  await click("#switch");
+  assert.deepEqual(await run(() => [...document.querySelectorAll(".acct-menu button")].map((e) => e.textContent)), ["Claude 1", "Claude 2", "GPT"]);
+  await click('.acct-menu button:nth-child(2)');
+  await eventually(async () => assert.equal(await run(() => document.querySelector("#switch").textContent), "Claude 2"));
+  await click("#switch");
+  await click('.acct-menu button:nth-child(1)');
+  await eventually(async () => assert.equal(await run(() => document.querySelector("#switch").textContent), "Claude 1"));
+  await eventually(async () => assert.ok(await run(() => document.querySelectorAll(".prow").length > 0)), 20000);
+
+  await click("#export");
+  await eventually(async () => assert.equal(await run(() => document.querySelector(".proj-row span")?.textContent), "Projects: all 1"));
+  const saved = async (ext) => {
+    await click("#do-export");
+    const name = await eventually(async () => {
+      const s = await run(() => document.getElementById("exp-status").textContent);
+      assert.match(s, new RegExp(`^Saved “(.+ report - Claude 1 - .+\\.${ext})”\\. Show in folder$`));
+      return s.match(/“(.+)”/)[1];
+    }, 30000);
+    const file = path.join(exportsDir, name);
+    assert.ok(existsSync(file), `no file ${name}`);
+    return readFileSync(file);
+  };
+  await click('[data-format="csv"]');
+  const csv = (await saved("csv")).toString("utf8");
+  assert.ok(csv.startsWith("\ufeffDate,Account,Project,Model,Effort,Computer,"), csv.slice(0, 80));
+  assert.match(csv, /,Claude 1,sample-project,claude-opus-5-5,/);
+  await click('[data-format="xlsx"]');
+  assert.equal((await saved("xlsx")).subarray(0, 2).toString(), "PK", "a workbook is a zip file");
+  // The PDF is drawn in a window of its own and printed to the file.
+  await click('[data-format="pdf"]');
+  const pdf = await saved("pdf");
+  assert.equal(pdf.subarray(0, 5).toString(), "%PDF-");
+  assert.ok(pdf.length > 5000, `a PDF of ${pdf.length} bytes`);
+  await eventually(async () => assert.equal((await handles()).length, 2, "the report window closes"));
+  // Hidden names: the project is "Project A" and its name is nowhere in the file.
+  await click('label.check:has([data-exp-flag="hide_names"])');
+  await click('[data-format="csv"]');
+  const hidden = (await saved("csv")).toString("utf8");
+  assert.match(hidden, /,Project A,/);
+  assert.ok(!hidden.includes("sample-project"));
   await click("#close");
   await eventually(async () => assert.equal((await handles()).length, 1));
   await switchTo(panel);
@@ -459,6 +527,20 @@ test("session titles: sharing is on by default; both title switches are saved", 
   await eventually(() => assert.notEqual(config().model_titles, true)); // off is left out of the file
 });
 
+test("extra usage display: Money, Percent or Tokens is saved and reaches the panel", async () => {
+  assert.equal(config().extra_display ?? "money", "money");
+  await click('#extra-display button[data-mode="percent"]');
+  await eventually(() => assert.equal(config().extra_display, "percent"));
+  const mode = () => wd("POST", "/execute/async", {
+    script: "const done = arguments[arguments.length - 1]; window.__TAURI__.core.invoke('get_snapshot').then((s) => done(s.extra_display), (e) => done('error: ' + e));",
+    args: [],
+  });
+  await eventually(async () => assert.equal(await mode(), "percent"));
+  await eventually(async () => assert.equal(await run(() => document.querySelector("#extra-display button.on")?.dataset.mode), "percent"));
+  await click('#extra-display button[data-mode="money"]');
+  await eventually(() => assert.equal(config().extra_display, "money"));
+});
+
 // The control is shown on macOS only (Windows has no number by the tray
 // icon); the command and the saved setting are the same everywhere.
 test("menu bar: the first card by default; an account or the lowest of all is saved", async () => {
@@ -513,6 +595,25 @@ test("the connected status line saves the reading and shows the user's own line"
   const saved = JSON.parse(readFileSync(path.join(latest, files[0]), "utf8"));
   assert.equal(saved.session.used_percent, 30);
   assert.equal(saved.account, "demo-one@example.com");
+});
+
+test("the status line skips an idle terminal's old figures and marks a limit raised mid-week", async () => {
+  // As seen 2026-12-18 (made-up figures): the week went from 100% used to
+  // 20% with the same reset time after an admin's grant.
+  const input = (sid, week) => JSON.stringify({ session_id: sid, rate_limits: { five_hour: { used_percentage: 5, resets_at: 4102400000 }, seven_day: { used_percentage: week, resets_at: 4102444800 } } });
+  const latest = path.join(home, ".tknview", "latest");
+  const saved = () => JSON.parse(readFileSync(path.join(latest, readdirSync(latest)[0]), "utf8")).weekly;
+  hook(["statusline"], input("e2e-busy", 99));
+  hook(["statusline"], input("e2e-busy", 100));
+  hook(["statusline"], input("e2e-idle", 70));
+  assert.equal(saved().used_percent, 100, "the idle terminal's 70% wasn't saved");
+  hook(["statusline"], input("e2e-busy", 20));
+  assert.equal(saved().used_percent, 20);
+  assert.ok(saved().raised_at > 0, "marked as a raised limit");
+  hook(["statusline"], input("e2e-idle", 70));
+  assert.equal(saved().used_percent, 20, "old figures from before the raise stay out");
+  const terminals = readdirSync(path.join(home, ".tknview", "terminals")).map((f) => readFileSync(path.join(home, ".tknview", "terminals", f), "utf8")).join("");
+  assert.ok(!terminals.includes("e2e-busy"), "session ids are kept only as a hash");
 });
 
 test("Connect Codex, and its hook leaves a hint", async () => {

@@ -86,33 +86,84 @@ function extraLeft(x) {
   return null;
 }
 
+// How the extra usage is shown (Settings): "money", "percent" or "tokens".
+// Percent with a cap is exact (the share of it left); without one it, and
+// tokens always, are estimates from the account's own use (Stats: points of
+// the week and tokens a dollar of its use moves), marked "≈" or "+"; money
+// until there's enough to estimate from.
+function extraMode() {
+  return (snap && snap.extra_display) || "money";
+}
+
+function tokensText(n) {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
+  if (n >= 1e7) return `${Math.round(n / 1e6)}M`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${Math.round(n / 1e3)}k`;
+  return `${Math.round(n)}`;
+}
+
+function pointsText(p) {
+  return p < 10 ? p.toFixed(1).replace(/\.0$/, "") : `${Math.round(p)}`;
+}
+
+// The estimates for this extra usage, each null when it can't be made.
+function extraEstimates(x) {
+  const spent = x.spent != null ? x.spent : null;
+  const rest = x.limit && spent != null ? Math.max(0, x.limit - spent) : null;
+  return {
+    points: spent != null && x.week_points_per_dollar ? spent * x.week_points_per_dollar : null,
+    tokens: spent != null && x.tokens_per_dollar ? spent * x.tokens_per_dollar : null,
+    tokensLeft: rest != null && x.tokens_per_dollar ? rest * x.tokens_per_dollar : null,
+  };
+}
+
 // The foot's note for a card on extra usage, and its tooltip.
 function extraNote(x, w) {
   const back = `Plan limit back in ${resetText(w.resets_at, false).main}`;
   if (x.limit_reached) return { text: "Extra usage used up", cls: "bad", title: `The extra usage budget is spent. ${back}.` };
   const left = extraLeft(x);
+  const mode = extraMode();
+  const est = extraEstimates(x);
+  const capped = x.limit && x.spent != null;
   let text = "Extra usage on";
-  if (x.limit && x.spent != null) text = `Extra · ${cash(Math.max(0, x.limit - x.spent), x.currency)} of ${cash(x.limit, x.currency)} left`;
+  let guess = "";
+  if (capped && mode === "percent") text = `Extra · ${Math.round(left)}% of ${cash(x.limit, x.currency)} left`;
+  else if (capped && mode === "tokens" && est.tokensLeft != null) {
+    text = `Extra · ≈${tokensText(est.tokensLeft)} tokens left of ${cash(x.limit, x.currency)}`;
+    guess = " Tokens are estimated from this account's own use.";
+  } else if (capped) text = `Extra · ${cash(Math.max(0, x.limit - x.spent), x.currency)} of ${cash(x.limit, x.currency)} left`;
   else if (left != null) text = `Extra · ${Math.round(left)}% left`;
-  else if (x.spent != null) text = `Extra · ${cash(x.spent, x.currency)} spent`;
-  return { text, cls: "extra", title: `The plan limit is used up; extra usage keeps you going, billed per use. ${back}.` };
+  else if (mode === "percent" && est.points != null) {
+    text = `Extra · ≈${pointsText(est.points)}% of a week · ${cash(x.spent, x.currency)}`;
+    guess = " With no cap, the share of the week is estimated from this account's own use.";
+  } else if (mode === "tokens" && est.tokens != null) {
+    text = `Extra · ≈${tokensText(est.tokens)} tokens · ${cash(x.spent, x.currency)}`;
+    guess = " Tokens are estimated from this account's own use.";
+  } else if (x.spent != null) text = `Extra · ${cash(x.spent, x.currency)} spent`;
+  return { text, cls: "extra", title: `The plan limit is used up; extra usage keeps you going, billed per use. ${back}.${guess}` };
 }
 
 function extraRowHtml(key, w, x, weekly) {
   const r = resetText(w.resets_at, weekly);
   const left = extraLeft(x);
+  const mode = extraMode();
+  const est = extraEstimates(x);
   let fill, pct, money = false;
   if (x.limit_reached) {
     fill = `<i class="red" style="width:100%"></i>`;
     pct = "0%";
   } else if (left != null) {
     fill = `<i class="extra" style="width:${left}%"></i>`;
-    if (x.limit && x.spent != null) { pct = cash(Math.max(0, x.limit - x.spent), x.currency); money = true; }
-    else pct = `${Math.round(left)}%`;
+    const capped = x.limit && x.spent != null;
+    if (!capped || mode === "percent") pct = `${Math.round(left)}%`;
+    else if (mode === "tokens" && est.tokensLeft != null) pct = `≈${tokensText(est.tokensLeft)}`;
+    else { pct = cash(Math.max(0, x.limit - x.spent), x.currency); money = true; }
   } else {
     fill = `<i class="extra striped" style="width:100%"></i>`;
-    pct = x.spent != null ? cash(x.spent, x.currency) : "—";
-    money = x.spent != null;
+    if (mode === "percent" && est.points != null) pct = `+${pointsText(est.points)}%`;
+    else if (mode === "tokens" && est.tokens != null) pct = `+${tokensText(est.tokens)}`;
+    else { pct = x.spent != null ? cash(x.spent, x.currency) : "—"; money = x.spent != null; }
   }
   return `<div class="row on-extra${x.limit_reached ? " used-up" : ""}">
     <span class="key">${key}</span>
@@ -216,6 +267,22 @@ function spendRows(sp, th) {
   </div>`;
 }
 
+// A limit that grew inside its window (an admin's grant, a plan change):
+// said on the card until that window resets.
+function raisedAt(a) {
+  const w = [a.weekly, a.session].find((x) => x && x.raised_at);
+  if (!w) return null;
+  const t = new Date(w.raised_at);
+  const time = t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const today = t.toDateString() === new Date().toDateString();
+  const when = today ? time : `${t.toLocaleDateString([], { weekday: "short" })} ${time}`;
+  const which = w === a.weekly ? "weekly" : "5-hour";
+  return {
+    text: `Limit raised ${when}`,
+    title: `The ${which} limit grew in the middle of its window (an admin's grant or a plan change): usage dropped with the same reset time. Shown until it resets.`,
+  };
+}
+
 function cardHtml(a, th) {
   const brand = `<div class="brand"><span class="logo">${LOGOS[a.provider] || ""}${freeResetsHtml(a.free_resets)}</span><span class="label">${esc(a.label)}</span></div>`;
   const ok = a.status === "ok";
@@ -242,6 +309,9 @@ function cardHtml(a, th) {
     note = `<span class="note" title="Estimated at list price from Claude Code's own session costs">${esc(text)}</span>`;
   } else if (ok && a.warning) {
     note = `<span class="note warn" title="${esc(a.warning)}">${esc(a.warning)}</span>`;
+  } else if (ok && raisedAt(a)) {
+    const r = raisedAt(a);
+    note = `<span class="note extra raised" title="${esc(r.title)}">${esc(r.text)}</span>`;
   } else if (!ok) {
     const title = a.status === "setup" ? "Not connected" : "Can't update";
     const msg = a.message ? a.message[0].toUpperCase() + a.message.slice(1) : "";
@@ -378,10 +448,11 @@ function extraSamples(base, ago) {
   });
   return [
     card("x1", "Extra on", on({ spent: 0 })),
-    card("x2", "No cap", on({ spent: 4.2 }), out),
-    card("x3", "Capped", on({ spent: 18, limit: 50, used_percent: 36 }), out),
+    card("x2", "No cap", on({ spent: 4.2, week_points_per_dollar: 1.2, tokens_per_dollar: 8e5 }), out),
+    card("x3", "Capped", on({ spent: 18, limit: 50, used_percent: 36, tokens_per_dollar: 8e5 }), out),
     card("x4", "Used up", on({ spent: 50, limit: 50, used_percent: 100, limit_reached: true }), out),
-    card("x5", "Both out", on({ spent: 4.2 }), out, { left: 0, resets_at: base.weekly.resets_at }),
+    { ...card("x6", "Raised", null, null, { left: 80, resets_at: base.weekly.resets_at, raised_at: ago(25) }) },
+    card("x5", "Both out", on({ spent: 4.2, week_points_per_dollar: 1.2, tokens_per_dollar: 8e5 }), out, { left: 0, resets_at: base.weekly.resets_at }),
   ];
 }
 
@@ -402,6 +473,8 @@ function statesSnapshot() {
     // Claude's extra usage: available, in use (no cap / a cap), used up, both windows used up.
     ...extraSamples(s.accounts[0], ago),
   ];
+  // index.html?extra=percent#states: the extra usage another way.
+  s.extra_display = new URLSearchParams(location.search).get("extra") || "money";
   return s;
 }
 

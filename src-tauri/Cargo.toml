@@ -1,6 +1,6 @@
 [package]
 name = "tknview"
-version = "0.1.5"
+version = "0.1.6"
 description = "Menu bar / tray monitor for AI subscription usage limits"
 edition = "2021"
 
@@ -46,12 +46,21 @@ base64 = "0.22"
 tauri-plugin-dialog = "2"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 tauri-plugin-updater = "2"
+# Report export as an Excel workbook (zip already in the tree via the updater).
+rust_xlsxwriter = { version = "0.106.0", default-features = false }
 
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Already in the tree via Tauri; reads the relay key from Credential Manager.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+# Already in the tree via Tauri: WebView2 prints the exported report to a PDF.
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already in the tree via Tauri; used to seed the menu bar icon's position.
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSUserDefaults", "NSString"] }
+
+[dev-dependencies]
+# Reads back the exported workbook in its test.
+zip = { version = "9", default-features = false, features = ["deflate"] }

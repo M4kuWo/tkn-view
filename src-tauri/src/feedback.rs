@@ -199,6 +199,7 @@ mod tests {
             accounts,
             sync_error: None,
             device_name: Some("Alex's laptop".into()),
+            extra_display: "money".into(),
         }
     }
 
