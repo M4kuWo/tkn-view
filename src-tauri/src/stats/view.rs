@@ -199,6 +199,20 @@ pub struct Chart {
     pub buckets: Vec<Bucket>,
 }
 
+/// A free reset used (`kind` "reset"), or the limit raised ("raised"), at
+/// `at`: usage started over there.
+#[derive(Debug, Clone, Serialize)]
+pub struct LimitMark {
+    pub at: DateTime<Utc>,
+    pub kind: &'static str,
+    /// Taken from the readings alone, not from the count of free resets.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub guessed: bool,
+    /// Which limits it emptied (a full reset both; a 5-hour reset one).
+    pub five_hour: bool,
+    pub weekly: bool,
+}
+
 /// The account was seen on a new plan from `at`.
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanMark {
@@ -235,6 +249,8 @@ pub struct View {
     /// Plan changes in the range, and the plan at its end.
     pub plans: Vec<PlanMark>,
     pub plan: Option<String>,
+    /// Free resets used and limits raised in the range, oldest first.
+    pub marks: Vec<LimitMark>,
 }
 
 /// Projects with their own colour in the chart.
@@ -295,7 +311,7 @@ fn window_bounds(history: &History, q: &Query, w: Window) -> Bounds {
     match past.get(q.back - 1) {
         Some(s) => Bounds {
             from: s.start,
-            to: s.resets_at,
+            to: s.end(),
             approximate: false,
             window: Some((w, Some((*s).clone()))),
             prev: past.len() > q.back,
@@ -409,9 +425,22 @@ fn sort_by_part<T>(v: &mut [T], total: impl Fn(&T) -> &Total) {
 pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
     let b = bounds(stats, history, q);
     let kind = if q.range == Range::Session { Window::Session } else { Window::Weekly };
-    let share_of = |v: &SliceValue| match kind {
-        Window::Session => v.session_share,
-        Window::Weekly => v.week_share,
+    // A 5-hour or weekly range takes only its own window's part of a
+    // quarter hour it shares with the window before or after it (a reset
+    // inside the slice): the part of the window ending inside a slice is
+    // its `*_before`.
+    let own = b.window.as_ref().map(|(_, s)| (b.from, s.as_ref().map(|s| s.end()).filter(|e| *e == b.to)));
+    let share_of = |k: &SliceKey, v: &SliceValue| {
+        let (all, before) = match kind {
+            Window::Session => (v.session_share, v.session_before),
+            Window::Weekly => (v.week_share, v.week_before),
+        };
+        let inside = |t: DateTime<Utc>| !k.day && k.start < t && t < k.start + slice_len();
+        match own {
+            Some((_, Some(end))) if inside(end) => before,
+            Some((from, _)) if inside(from) => (all - before).max(0.0),
+            _ => all,
+        }
     };
     let mut unmatched = 0;
     let mut items: Vec<(&SliceKey, &SliceValue)> = vec![];
@@ -427,7 +456,7 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
             }
         } else if k.account == q.account {
             if k.project == UNATTRIBUTED {
-                unattributed += share_of(v);
+                unattributed += share_of(k, v);
                 lost.push((k, v));
             } else if q.only.is_some_and(|only| !only.contains(&k.project)) {
                 continue;
@@ -445,7 +474,7 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
         (Some(_), _) | (None, None) => None,
         (None, Some(since)) if since >= b.to || q.range == Range::Session => None,
         (None, Some(since)) => {
-            let shared: f64 = items.iter().map(|(_, v)| share_of(v)).sum();
+            let shared: f64 = items.iter().map(|(k, v)| share_of(k, v)).sum();
             Some(Limit { window: kind, used: shared + unattributed, unattributed, estimated: 0.0, since, history_from: began })
         }
     };
@@ -464,12 +493,12 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
         Measure::Cost => t.cost,
         Measure::Tokens => t.total_tokens as f64,
     };
-    let slice_value = |_: &SliceKey, v: &SliceValue| match measure {
-        Measure::Percent => share_of(v),
+    let slice_value = |k: &SliceKey, v: &SliceValue| match measure {
+        Measure::Percent => share_of(k, v),
         Measure::Cost => v.cost,
         Measure::Tokens => v.tokens.total() as f64,
     };
-    let share = |v: &SliceValue| if can_percent { Some(share_of(v)) } else { None };
+    let share = |k: &SliceKey, v: &SliceValue| if can_percent { Some(share_of(k, v)) } else { None };
 
     let mut total = Total::default();
     let mut projects: BTreeMap<String, (Total, BTreeMap<String, Session>)> = BTreeMap::new();
@@ -477,7 +506,7 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
     let mut efforts: BTreeMap<String, Total> = BTreeMap::new();
     let mut computers: BTreeMap<String, Total> = BTreeMap::new();
     for (k, v) in &items {
-        let sh = share(v);
+        let sh = share(k, v);
         total.add(v, sh);
         let (pt, sessions) = projects.entry(k.project.clone()).or_default();
         pt.add(v, sh);
@@ -579,6 +608,29 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
             plans.push(PlanMark { at: c.at, plan: c.plan.clone(), before: Some(changes[i - 1].plan.clone()) });
         }
     }
+    // Free resets used (seen in either window: one full reset empties both)
+    // and raises of the limit shown, in the range.
+    let mut marks: Vec<LimitMark> = vec![];
+    let near = Duration::minutes(SLICE_MINUTES);
+    for w in [Window::Session, Window::Weekly] {
+        for s in history.windows_of(q.provider, q.account, w) {
+            for r in s.resets_used.iter().filter(|r| r.at >= b.from && r.at <= b.to) {
+                match marks.iter_mut().find(|m| m.kind == "reset" && (m.at - r.at).abs() <= near) {
+                    Some(m) => {
+                        m.at = m.at.min(r.at);
+                        m.guessed &= r.guessed;
+                        m.five_hour |= w == Window::Session;
+                        m.weekly |= w == Window::Weekly;
+                    }
+                    None => marks.push(LimitMark { at: r.at, kind: "reset", guessed: r.guessed, five_hour: w == Window::Session, weekly: w == Window::Weekly }),
+                }
+            }
+            if let Some(at) = s.raised_at.filter(|at| w == kind && *at >= b.from && *at <= b.to) {
+                marks.push(LimitMark { at, kind: "raised", guessed: false, five_hour: w == Window::Session, weekly: w == Window::Weekly });
+            }
+        }
+    }
+    marks.sort_by_key(|m| m.at);
     View {
         from: b.from,
         to: b.to,
@@ -598,6 +650,7 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
         chart,
         plans,
         plan,
+        marks,
     }
 }
 
@@ -840,5 +893,37 @@ mod tests {
         q.range = Range::Custom(t("2026-12-09T22:00:00Z"), t("2026-12-10T22:00:00Z"));
         let one_day = build(&s, &History::default(), &q);
         assert_eq!((one_day.total.replies, one_day.chart.unit), (2, "hour"));
+    }
+
+    #[test]
+    fn a_window_takes_only_its_own_part_of_a_quarter_hour_it_shares() {
+        // A 5-hour reset at 10:07: the earlier window used 4 points in the
+        // 10:00 slice, the current one 3 (as `shares` works them out).
+        let names = HashMap::new();
+        let mut s = Stats::default();
+        add(&mut s, "2026-12-13T10:02:00Z", "acc", "pc", "h/o/app=app", "s1", "claude-opus-5-5", 1_000_000);
+        let mut h = History::default();
+        for (at, used, resets) in [
+            ("2026-12-13T09:58:00Z", 10.0, "2026-12-13T10:07:00Z"),
+            ("2026-12-13T10:05:00Z", 14.0, "2026-12-13T10:07:00Z"),
+            ("2026-12-13T10:08:00Z", 0.0, "2026-12-13T15:07:00Z"),
+            ("2026-12-13T10:13:00Z", 3.0, "2026-12-13T15:07:00Z"),
+        ] {
+            h.add(Observation {
+                provider: "claude".into(), account: "acc".into(), window: Window::Session, used_percent: used,
+                resets_at: Some(t(resets)), at: t(at), source: "statusline".into(), session: String::new(), plan: None, raised_at: None,
+            });
+        }
+        shares::work_out(&mut s, &mut h, t("2026-12-13T11:00:00Z"));
+        let mut q = query(Range::Session, &names);
+        (q.now, q.session_resets) = (t("2026-12-13T11:00:00Z"), Some(t("2026-12-13T15:07:00Z")));
+        let now = build(&s, &h, &q);
+        assert_eq!(now.projects[0].total.share, Some(3.0));
+        q.back = 1;
+        let before = build(&s, &h, &q);
+        assert_eq!((before.from, before.to), (t("2026-12-13T05:07:00Z"), t("2026-12-13T10:07:00Z")));
+        assert_eq!(before.projects[0].total.share, Some(4.0));
+        // The slice itself holds both (a range of dates takes it whole).
+        assert_eq!(s.slices.values().filter(|v| v.replies > 0).map(|v| v.session_share).sum::<f64>(), 7.0);
     }
 }

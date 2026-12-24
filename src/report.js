@@ -113,6 +113,7 @@ function weeksTable(r, a) {
     if (w.before) notes.push(`<span class="tag">began before ${esc(day(`${r.from_day}T12:00:00`))}</span>`);
     if (w.current) notes.push(`<span class="tag">so far</span>`);
     if (w.raised_at) notes.push(`<span class="tag raised">Limit raised ${esc(when(w.raised_at))}</span>`);
+    for (const r of w.resets_used || []) notes.push(`<span class="tag reset" title="${r.guessed ? "Seen from the usage alone" : ""}">Free reset used ${esc(when(r.at))}${r.guessed ? " (estimated)" : ""}</span>`);
     return `<tr><td>${esc(day(w.start))} – ${esc(day(w.resets_at))}</td><td class="n"><span class="used"><i style="width:${used}%"></i></span>${esc(pct(w.used))}</td><td>${ran}</td><td class="n">${w.past_limit ? esc(dollars(w.past_limit)) : "—"}</td><td>${notes.join(" ")}</td></tr>`;
   });
   const f = a.five_hour;
@@ -185,6 +186,9 @@ function chart(r, a) {
   for (const w of a.weeks) {
     if (w.full_at && new Date(w.full_at) >= from && new Date(w.full_at) < to) marks.push([xOf(w.full_at), `ran out ${when(w.full_at)}`, "#16181d"]);
     if (w.raised_at && new Date(w.raised_at) >= from && new Date(w.raised_at) < to) marks.push([xOf(w.raised_at), `limit raised ${when(w.raised_at)}`, "#5b3fd1"]);
+    for (const r of w.resets_used || []) {
+      if (new Date(r.at) >= from && new Date(r.at) < to) marks.push([xOf(r.at), `free reset used ${when(r.at)}`, "#1f8a6e"]);
+    }
   }
   marks.sort((p, q) => p[0] - q[0]);
   let lastEnd = -Infinity;
@@ -338,7 +342,7 @@ function sampleReport() {
       all_projects: 4,
       shown_part: null,
       outside: 12,
-      weeks: [wk(-3, 100, 1.2, null, 18.4, true, false), wk(4, 100, 9.2, 10, 23.7, false, false), wk(11, 87, null, null, 0, false, true)],
+      weeks: [wk(-3, 100, 1.2, null, 18.4, true, false), wk(4, 100, 9.2, 10, 23.7, false, false), { ...wk(11, 87, null, null, 0, false, true), resets_used: [{ at: iso(from.getTime() + 13 * 86400e3 + 11 * 3600e3) }] }],
       weekly_ran_out: 2,
       five_hour: { windows: 31, ran_out: 9, at_limit_minutes: 400 },
       past_limit: 42.1,

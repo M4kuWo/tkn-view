@@ -127,7 +127,11 @@ pub fn parse(line: &str, ctx: &mut FileContext) -> Vec<Line> {
                 }
             }
             // Which reading is which window: by its length, not its position.
+            // Only Codex's own limit (`limit_id` "codex", or none said): another
+            // limit's lower numbers would look like usage falling.
             let r = &p["rate_limits"];
+            static NONE: Value = Value::Null;
+            let r = if r["limit_id"].as_str().is_none_or(|id| id == "codex") { r } else { &NONE };
             let (mut session, mut weekly) = (None, None);
             for w in [&r["primary"], &r["secondary"]] {
                 let Some(use_) = window(w) else { continue };
@@ -206,6 +210,17 @@ mod tests {
         // No limits at all (an API-key login) is no sign of a change.
         let none = COUNT.replace(r#""rate_limits":{"#, r#""rate_limits":null,"x":{"#);
         assert!(parse(&none, &mut ctx).iter().all(|l| matches!(l, Line::Reply(_))));
+    }
+
+    #[test]
+    fn only_codex_own_limit_is_read() {
+        let mut ctx = ctx_after_meta();
+        let own = COUNT.replace(r#""rate_limits":{"#, r#""rate_limits":{"limit_id":"codex","#);
+        assert!(matches!(parse(&own, &mut ctx).last(), Some(Line::Limits(_))));
+        // Another limit (say, one model's own) moves on its own: its numbers
+        // aren't Codex's 5-hour and weekly usage.
+        let other = COUNT.replace(r#""rate_limits":{"#, r#""rate_limits":{"limit_id":"codex_other","#);
+        assert!(parse(&other, &mut ctx).iter().all(|l| matches!(l, Line::Reply(_))));
     }
 
     #[test]

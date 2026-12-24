@@ -7,7 +7,7 @@ use crate::stats::engine::{self, Engine};
 use crate::stats::report::{self, Report};
 use crate::stats::view::{Measure, Query, Range, View};
 use crate::{config_dir, hook_targets, show_window, test_config_dir, AppState};
-use crate::stats::limits::{Observation, Window};
+use crate::stats::limits::{Observation, ResetSeen, Window};
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -81,7 +81,9 @@ pub fn start(app: &AppHandle) {
             let first = h.state::<StatsApp>().engine.scanned_at.lock().unwrap().is_none();
             let counted = tauri::async_runtime::spawn_blocking(move || scan_once(&h)).await.unwrap_or(0);
             let shares = handle.state::<StatsApp>().redraw_after_scan.swap(false, std::sync::atomic::Ordering::Relaxed);
-            if counted > 0 || first || shares {
+            // (A problem that came or went: the window shows it, or no more.)
+            let problem = handle.state::<StatsApp>().engine.problem_changed.swap(false, std::sync::atomic::Ordering::Relaxed);
+            if counted > 0 || first || shares || problem {
                 let _ = handle.emit("stats-changed", ());
             }
             // A pass reads a few MB at most: while it still finds replies (a
@@ -334,6 +336,17 @@ pub fn record(app: &AppHandle, store: &crate::providers::Store) {
     // running; with sample data, as the cards, none of this computer's.)
     let demo = app.state::<AppState>().config.lock().unwrap().demo;
     let kept = if demo { vec![] } else { crate::providers::push_files::history(crate::stats::sync::DAYS) };
+    // Free resets, as each source last said (a missing count says nothing;
+    // a count of 0 is kept: it says none are left).
+    let resets: Vec<ResetSeen> = store
+        .all()
+        .into_iter()
+        .filter_map(|r| {
+            let f = r.free_resets.as_ref()?;
+            Some(ResetSeen { provider: r.provider.clone(), account: r.account_id(), at: r.observed_at, available: f.available, expires: f.expires.clone() })
+        })
+        .collect();
+    sa.engine.record_resets(resets);
     for r in store.all().into_iter().chain(kept.iter()) {
         for (window, used) in [(Window::Session, &r.session), (Window::Weekly, &r.weekly)] {
             let Some(u) = used else { continue };

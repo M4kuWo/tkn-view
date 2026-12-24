@@ -2,7 +2,7 @@
 //! 30 days (work projects on weekdays, home projects in the evenings and at
 //! weekends) for the sample accounts. Made up; no log is read.
 
-use super::limits::{Observation, Window};
+use super::limits::{Observation, ResetSeen, Window};
 use super::project::Project;
 use super::{Event, StatsFile, Tokens};
 use chrono::{DateTime, Datelike, Duration, DurationRound, Timelike, Utc};
@@ -107,7 +107,8 @@ pub fn sample(me: &str, now: DateTime<Utc>) -> StatsFile {
 /// Limit readings for the sample cards' current and earlier windows, every
 /// 15 minutes: most of each rise follows the sample replies, the rest comes
 /// at quiet times (as claude.ai use would), so windows show some
-/// Unattributed. The sample Codex account moved from plus to pro this week.
+/// Unattributed. The sample Codex account moved from plus to pro this week,
+/// and used a free reset halfway through the week two weeks back.
 fn sample_readings(f: &mut StatsFile, now: DateTime<Utc>) {
     for r in crate::providers::demo::readings() {
         let account = crate::providers::account_id(&r.provider, &r.email);
@@ -129,16 +130,30 @@ fn sample_readings(f: &mut StatsFile, now: DateTime<Utc>) {
                     .collect();
                 let all: f64 = slices.iter().map(|(_, w)| w).sum();
                 let span = (last - start).num_seconds().max(1) as f64;
-                let mut t = start + Duration::minutes(15);
-                while t <= last {
+                let used_at = |t: DateTime<Utc>| {
                     let done: f64 = slices.iter().filter(|(s, _)| *s < t).map(|(_, w)| w).sum();
                     let by_use = if all > 0.0 { done / all } else { 0.0 };
                     let by_time = (t - start).num_seconds() as f64 / span;
+                    ((0.8 * by_use + 0.2 * by_time) * target * 10.0).round() / 10.0
+                };
+                // (A free reset: from here the week counts from nothing again.)
+                let reset = (r.provider == "codex" && window == Window::Weekly && back == 2).then(|| (start + (last - start) / 2).duration_trunc(Duration::minutes(15)).unwrap_or(start));
+                if let Some(at) = reset {
+                    for (seen, available) in [(at - Duration::minutes(15), 2), (at + Duration::minutes(15), 1)] {
+                        f.limits.note_free_resets(ResetSeen { provider: r.provider.clone(), account: account.clone(), at: seen, available, expires: vec![] });
+                    }
+                }
+                let mut t = start + Duration::minutes(15);
+                while t <= last {
+                    let used_percent = match reset {
+                        Some(at) if t > at => ((used_at(t) - used_at(at)).max(0.0) * 10.0).round() / 10.0,
+                        _ => used_at(t),
+                    };
                     f.limits.add(Observation {
                         provider: r.provider.clone(),
                         account: account.clone(),
                         window,
-                        used_percent: ((0.8 * by_use + 0.2 * by_time) * target * 10.0).round() / 10.0,
+                        used_percent,
                         resets_at: Some(end),
                         at: t,
                         source: "demo".into(),
@@ -150,5 +165,18 @@ fn sample_readings(f: &mut StatsFile, now: DateTime<Utc>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sample_codex_account_used_a_free_reset_two_weeks_back() {
+        let f = sample("pc", Utc::now());
+        let used: Vec<_> = f.limits.windows.iter().filter(|w| w.provider == "codex" && w.window == Window::Weekly).flat_map(|w| w.resets_used.clone()).collect();
+        assert_eq!(used.len(), 1, "{used:?}");
+        assert!(!used[0].guessed, "seen from the count going down");
     }
 }

@@ -71,8 +71,8 @@ pub fn notices(stats: &Stats, limits: &History, scan: &ScanState, provider: &str
         }
     }
 
-    // 3. Models with no list price (Codex has none by design).
-    if provider == "claude" {
+    // 3. Models with no list price.
+    {
         let from = now - Duration::days(UNPRICED_DAYS);
         let models: BTreeSet<&str> = stats
             .slices
@@ -83,7 +83,7 @@ pub fn notices(stats: &Stats, limits: &History, scan: &ScanState, provider: &str
         if !models.is_empty() {
             let list = models.into_iter().take(3).collect::<Vec<_>>().join(", ");
             out.push(format!(
-                "No list price for {list} yet: its replies have no cost, and their share of the limit leans on tokens. A new model? TKN View needs an update to price it."
+                "No list price for {list} yet: its replies have no cost, and their share of the limit is estimated from what the account's other models cost per token. A new model? TKN View needs an update to price it."
             ));
         }
     }

@@ -6,6 +6,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,7 +51,9 @@ pub struct WindowSummary {
     pub window: Window,
     pub start: DateTime<Utc>,
     pub resets_at: DateTime<Utc>,
-    /// The highest reading: how much of the limit the window used (so far).
+    /// How much of the limit the window used (so far): the highest reading,
+    /// plus what was used before each free reset in it (so more than 100
+    /// can be used without running out: see `full_at`).
     pub used: f64,
     pub unattributed: f64,
     /// Of `used`, what was given to replies by estimate (across gaps in
@@ -67,6 +70,63 @@ pub struct WindowSummary {
     /// When the limit grew inside the window (`providers::RAISE_POINTS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raised_at: Option<DateTime<Utc>>,
+    /// When free resets were used in it, oldest first: usage started over
+    /// from each (a raised limit is `raised_at`, not one of these).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resets_used: Vec<ResetUsed>,
+    /// The window ended before its reset time: the next one began early
+    /// (a 5-hour reset used). None: it ran to `resets_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// A free reset used inside a window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResetUsed {
+    pub at: DateTime<Utc>,
+    /// Taken from the readings alone (usage fell to almost nothing, or the
+    /// next window began early), not from the count of free resets going
+    /// down.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guessed: bool,
+}
+
+impl WindowSummary {
+    /// When the window really ended (or ends).
+    pub fn end(&self) -> DateTime<Utc> {
+        self.ended_at.unwrap_or(self.resets_at)
+    }
+
+    /// When the limit had room again after it ran out at `full`: the limit
+    /// raised, a free reset used, or the window's end.
+    pub fn room_after(&self, full: DateTime<Utc>) -> DateTime<Utc> {
+        self.raised_at.into_iter().chain(self.resets_used.iter().map(|r| r.at)).filter(|t| *t > full).min().map_or(self.end(), |t| t.min(self.end()))
+    }
+}
+
+/// What a source said about an account's free resets, unchanged from
+/// `from` to `to` (readings that agree extend the stretch).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResetCount {
+    pub provider: String,
+    pub account: String,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub available: u32,
+    /// When the available ones expire, soonest first (as the source says).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expires: Vec<DateTime<Utc>>,
+}
+
+/// One reading of an account's free resets (`model::FreeResets`), for
+/// `History::note_free_resets`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetSeen {
+    pub provider: String,
+    pub account: String,
+    pub at: DateTime<Utc>,
+    pub available: u32,
+    pub expires: Vec<DateTime<Utc>>,
 }
 
 /// A reading at least this high means the limit is used up.
@@ -95,6 +155,9 @@ pub struct History {
     pub observations: Vec<Observation>,
     pub windows: Vec<WindowSummary>,
     pub plans: Vec<PlanChange>,
+    /// Free resets seen per account, oldest first: where the count goes
+    /// down (and no reset expired), one was used.
+    pub free_resets: Vec<ResetCount>,
 }
 
 impl History {
@@ -144,6 +207,70 @@ impl History {
     pub fn prune(&mut self, now: DateTime<Utc>) {
         let cutoff = now - Duration::days(KEEP_DAYS);
         self.observations.retain(|o| o.at >= cutoff);
+        // (The newest stretch of each account stays: the next reading is
+        // compared with it.)
+        let mut newest: BTreeMap<(String, String), DateTime<Utc>> = BTreeMap::new();
+        for c in &self.free_resets {
+            let e = newest.entry((c.provider.clone(), c.account.clone())).or_insert(c.from);
+            *e = (*e).max(c.from);
+        }
+        self.free_resets.retain(|c| c.to >= cutoff || newest.get(&(c.provider.clone(), c.account.clone())) == Some(&c.from));
+    }
+
+    /// Keep a reading of an account's free resets: a stretch of equal
+    /// counts grows; a different count starts a new stretch. Readings
+    /// arriving out of order go where they belong.
+    pub fn note_free_resets(&mut self, r: ResetSeen) {
+        if r.account.is_empty() {
+            return;
+        }
+        let mine = |c: &ResetCount| c.provider == r.provider && c.account == r.account;
+        let same = |c: &ResetCount| c.available == r.available && c.expires == r.expires;
+        if self.free_resets.iter().any(|c| mine(c) && c.from <= r.at && r.at <= c.to && same(c)) {
+            return;
+        }
+        // The stretch just before (and just after) this reading.
+        let before = self.free_resets.iter().rposition(|c| mine(c) && c.from <= r.at);
+        let after = self.free_resets.iter().position(|c| mine(c) && c.from > r.at);
+        match (before, after) {
+            // Inside a stretch with another count: a lone odd reading isn't
+            // allowed to split it (sources agree; this is one late answer).
+            (Some(b), _) if self.free_resets[b].to > r.at => {}
+            (Some(b), _) if same(&self.free_resets[b]) => self.free_resets[b].to = r.at,
+            (_, Some(a)) if same(&self.free_resets[a]) => self.free_resets[a].from = r.at,
+            _ => {
+                let pos = self.free_resets.partition_point(|c| c.from <= r.at);
+                self.free_resets.insert(
+                    pos,
+                    ResetCount { provider: r.provider, account: r.account, from: r.at, to: r.at, available: r.available, expires: r.expires },
+                );
+            }
+        }
+    }
+
+    /// When a free reset of this account was used: each (after, by) says
+    /// one was used after the first time and by the second (the count went
+    /// down between two readings, by more than the resets that expired in
+    /// between).
+    pub fn resets_used(&self, provider: &str, account: &str) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+        let mine: Vec<&ResetCount> = self.free_resets.iter().filter(|c| c.provider == provider && c.account == account).collect();
+        mine.windows(2)
+            .filter(|p| {
+                let (a, b) = (p[0], p[1]);
+                let expired = a.expires.iter().filter(|e| **e > a.to && **e <= b.from).count() as u32;
+                a.available > b.available && a.available - b.available > expired
+            })
+            .map(|p| (p[0].to, p[1].from))
+            .collect()
+    }
+
+    /// Whether this account's free resets are known on both sides of `at`
+    /// and didn't go down across it (so a fall in usage there wasn't one).
+    pub fn no_reset_used_around(&self, provider: &str, account: &str, at: DateTime<Utc>) -> bool {
+        let mine: Vec<&ResetCount> = self.free_resets.iter().filter(|c| c.provider == provider && c.account == account).collect();
+        let before = mine.iter().rev().find(|c| c.from <= at);
+        let after = mine.iter().find(|c| c.to >= at);
+        matches!((before, after), (Some(b), Some(a)) if b.available <= a.available)
     }
 
     /// Keep a plan change (the first reading of a new plan; a late reading
@@ -259,6 +386,7 @@ mod tests {
             provider: "codex".into(), account: "a".into(), window: Window::Weekly,
             start: t("2026-10-01T00:00:00Z"), resets_at: t("2026-10-08T00:00:00Z"),
             used: 40.0, unattributed: 3.0, estimated: 0.0, readings: 9, plan: Some("plus".into()), full_at: None, raised_at: None,
+            resets_used: vec![], ended_at: None,
         });
         h.prune(t("2027-03-01T00:00:00Z"));
         assert!(h.observations.is_empty());
@@ -275,5 +403,32 @@ mod tests {
         h.prune(t("2026-12-13T12:00:00Z"));
         let accounts: Vec<(&str, &str)> = h.observations.iter().map(|o| (o.account.as_str(), o.session.as_str())).collect();
         assert_eq!(accounts, vec![("acc", "s1"), ("", "s2")]);
+    }
+
+    #[test]
+    fn free_resets_keep_stretches_and_a_count_going_down_is_a_use_unless_one_expired() {
+        let mut h = History::default();
+        let seen = |h: &mut History, at: &str, available: u32, expires: &[&str]| {
+            h.note_free_resets(ResetSeen { provider: "codex".into(), account: "a".into(), at: t(at), available, expires: expires.iter().map(|e| t(e)).collect() })
+        };
+        let two = ["2026-12-20T00:00:00Z", "2026-12-30T00:00:00Z"];
+        seen(&mut h, "2026-12-13T10:00:00Z", 2, &two);
+        seen(&mut h, "2026-12-13T11:00:00Z", 2, &two);
+        seen(&mut h, "2026-12-13T10:30:00Z", 2, &two); // inside: nothing new
+        seen(&mut h, "2026-12-13T09:00:00Z", 2, &two); // late: the stretch began earlier
+        assert_eq!(h.free_resets.len(), 1);
+        assert_eq!((h.free_resets[0].from, h.free_resets[0].to), (t("2026-12-13T09:00:00Z"), t("2026-12-13T11:00:00Z")));
+        // One used (the one expiring first is still there: the other went).
+        seen(&mut h, "2026-12-14T09:00:00Z", 1, &["2026-12-20T00:00:00Z"]);
+        assert_eq!(h.resets_used("codex", "a"), vec![(t("2026-12-13T11:00:00Z"), t("2026-12-14T09:00:00Z"))]);
+        // The last one expired: the count went down, but nothing was used.
+        seen(&mut h, "2026-12-21T09:00:00Z", 0, &[]);
+        assert_eq!(h.resets_used("codex", "a").len(), 1);
+        assert!(h.no_reset_used_around("codex", "a", t("2026-12-13T10:30:00Z")));
+        assert!(!h.no_reset_used_around("codex", "a", t("2026-12-14T08:00:00Z")));
+        assert!(h.resets_used("codex", "other").is_empty());
+        // Old stretches go with the readings; the newest stays to compare with.
+        h.prune(t("2027-03-01T00:00:00Z"));
+        assert_eq!(h.free_resets.iter().map(|c| c.available).collect::<Vec<_>>(), vec![0]);
     }
 }

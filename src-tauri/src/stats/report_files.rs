@@ -181,6 +181,10 @@ fn xlsx_inner(r: &Report, offset: FixedOffset) -> Result<Vec<u8>, XlsxError> {
                 _ => Value::Empty,
             }),
             col("Limit raised", move |x: &W| x.1.raised_at.map_or(Value::Empty, |t| text(&local(t, offset)))),
+            col("Free reset used", move |x: &W| {
+                let all: Vec<String> = x.1.resets_used.iter().map(|r| format!("{}{}", local(r.at, offset), if r.guessed { " (estimated)" } else { "" })).collect();
+                if all.is_empty() { Value::Empty } else { text(&all.join("; ")) }
+            }),
             col("Past the limit, list price ($)", |x: &W| Value::Number(round(x.1.past_limit, 2))),
             col("Note", |x: &W| {
                 let mut notes = vec![];

@@ -150,6 +150,12 @@
 /* Plan changes on the chart */
 .chart .planmark line { stroke: #c9ccd3; stroke-dasharray: 3 3; }
 .chart .planmark text { fill: var(--text); font-weight: 700; }
+.chart .limitmark line { stroke-width: 1.5; stroke-dasharray: 2 2; }
+.chart .limitmark.reset line { stroke: #4fc3a1; }
+.chart .limitmark.raised line { stroke: #8f7cff; }
+.chart .limitmark text { font-weight: 700; font-size: 10px; }
+.chart .limitmark.reset text { fill: #4fc3a1; }
+.chart .limitmark.raised text { fill: #8f7cff; }
 
 /* The account in the title switches to another one */
 .who-wrap { position: relative; display: inline-flex; }

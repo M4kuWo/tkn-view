@@ -242,10 +242,14 @@ function splitRows(rows, v) {
 
 /** The used part of the limit as one bar: projects, then Unattributed, then what's left. */
 function limitBar(v) {
+  // After a free reset a window can use more than one limit's worth: the
+  // bar is then all of what it used.
+  const whole = Math.max(100, v.limit.used);
+  const w = (x) => `${((x / whole) * 100).toFixed(2)}%`;
   const segs = v.projects
     .filter((p) => (p.total.share || 0) > 0)
-    .map((p) => `<i style="width:${p.total.share}%;background:${colorOf(v, p.id)}" title="${esc(`${p.label}: ${shareText(p.total.share)}`)}"></i>`);
-  if (v.limit.unattributed > 0) segs.push(`<i class="hatch" style="width:${v.limit.unattributed}%" title="${UNSEEN}: ${esc(shareText(v.limit.unattributed))}"></i>`);
+    .map((p) => `<i style="width:${w(p.total.share)};background:${colorOf(v, p.id)}" title="${esc(`${p.label}: ${shareText(p.total.share)}`)}"></i>`);
+  if (v.limit.unattributed > 0) segs.push(`<i class="hatch" style="width:${w(v.limit.unattributed)}" title="${UNSEEN}: ${esc(shareText(v.limit.unattributed))}"></i>`);
   return `<div class="limitbar" role="img" aria-label="${Math.round(v.limit.used)}% of the limit used">${segs.join("")}</div>`;
 }
 
@@ -262,11 +266,19 @@ function measureSwitch(v) {
   </div>`;
 }
 
+// "Free reset used, Mon 22 Dec 10:40: the 5-hour and weekly limits started over".
+function limitMarkText(m) {
+  if (m.kind !== "reset") return `Limit raised, ${timeText(m.at, true)}: usage started over`;
+  const which = m.five_hour && m.weekly ? "the 5-hour and weekly limits" : m.five_hour ? "the 5-hour limit" : "the weekly limit";
+  return `Free reset used, ${timeText(m.at, true)}: ${which} started over`
+    + (m.guessed ? " (seen from the usage alone: the count of free resets wasn't read then)" : "");
+}
+
 function summary(v, tool) {
   const which = v.limit?.window === "session" ? "5-hour" : "weekly";
   const sub = [
     v.measure !== "percent" && v.limit
-      ? v.limit.used >= 100 ? `${(v.limit.used / 100).toFixed(1)} weekly limits' worth` : `${shareText(v.limit.used)} of the ${which} limit`
+      ? v.limit.used >= 100 && !isWindow() ? `${(v.limit.used / 100).toFixed(1)} weekly limits' worth` : `${shareText(v.limit.used)} of the ${which} limit`
       : null,
     v.measure !== "cost" && v.total.cost > 0 ? `≈ ${dollars(v.total.cost)} at list price` : null,
     v.measure !== "tokens" ? `${tokensText(v.total.total_tokens)} tokens` : null,
@@ -299,6 +311,11 @@ function summary(v, tool) {
       ? "use before that has no share, so it shows as Unattributed."
       : "days before have no share."}</p>`
     : "";
+  // A free reset used in the range: shares after it count from there.
+  const resets = (v.marks || []).filter((m) => m.kind === "reset");
+  const resetNote = resets.length
+    ? `<p class="hint resets-used">${resets.map((m) => esc(limitMarkText(m))).join(". ")}.</p>`
+    : "";
   const nav = isWindow() && (v.prev || v.next)
     ? `<button class="wnav" id="prev" ${v.prev ? "" : "disabled"} title="The window before" aria-label="The window before">${ICON.left}</button>`
     : "";
@@ -310,7 +327,7 @@ function summary(v, tool) {
     ${big}
     <div class="sub">${esc(sub)}</div>
     <div class="period-row">${nav}<p class="hint period">${esc(periodText(v))}</p>${navNext}</div>
-    ${noReadings}${partly}
+    ${noReadings}${partly}${resetNote}
   </section>`;
 }
 
@@ -377,6 +394,11 @@ function chartSvg(v) {
     const what = `Plan: ${m.before ? `${m.before} → ` : ""}${m.plan}, ${timeText(m.at, true)}`;
     return `<g class="planmark"><title>${esc(what)}</title><line x1="${x}" x2="${x}" y1="${TOP - 2}" y2="${BASE}"/><text x="${x + 3}" y="${TOP + 9}">${esc(m.plan)}</text></g>`;
   });
+  // A free reset used or the limit raised: usage started over there.
+  for (const m of v.marks || []) {
+    const x = Math.max(1, Math.min(W - 1, ((new Date(m.at).getTime() - t0) / (step * n)) * W));
+    marks.push(`<g class="limitmark ${m.kind === "reset" ? "reset" : "raised"}"><title>${esc(limitMarkText(m))}</title><line x1="${x}" x2="${x}" y1="${TOP - 2}" y2="${BASE}"/><text x="${x + 3}" y="${TOP + 20}">${m.kind === "reset" ? "reset" : "raised"}</text></g>`);
+  }
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(UNIT_TITLE[c.unit])}">
     <defs><pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="#4a4f59"/><rect width="2" height="5" fill="#8b919c"/></pattern></defs>
     <line class="grid" x1="0" x2="${W}" y1="${TOP}" y2="${TOP}"/>

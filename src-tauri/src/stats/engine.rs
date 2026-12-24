@@ -2,13 +2,14 @@
 //! so often, and the queries of the Stats window. Scans work on a copy, so
 //! the window never waits for a long first scan.
 
-use super::limits::Observation;
+use super::limits::{Observation, ResetSeen};
 use super::project::Resolver;
 use super::scan::{ClaudeFolder, Scanner, Sources};
 use super::view::{self, Query};
-use super::{Loaded, StatsFile};
+use super::StatsFile;
 use chrono::{DateTime, Utc};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 pub struct Engine {
@@ -26,6 +27,34 @@ pub struct Engine {
     pending_remote: Mutex<Vec<Incoming>>,
     /// The same for model titles: (session, title if one came, when tried).
     pending_names: Mutex<Vec<(String, Option<String>, DateTime<Utc>)>>,
+    /// The same for counts of free resets.
+    pending_resets: Mutex<Vec<ResetSeen>>,
+    /// Whether the store may be saved over the file (`Gate`).
+    gate: Mutex<Gate>,
+    /// `problem` changed during a scan: the window should ask again.
+    pub problem_changed: AtomicBool,
+}
+
+/// What keeps the store from being saved over the file. Two separate
+/// reasons: a copy made later never lifts the first.
+#[derive(Default)]
+struct Gate {
+    /// The file couldn't be read, or couldn't be moved aside: never
+    /// written over.
+    unread: bool,
+    /// The copy from before this version loaded the file, still to be made:
+    /// the bytes it loaded and the version that saved them. Tried again
+    /// before each save.
+    owed: Option<(Vec<u8>, String)>,
+}
+
+/// Starts the problem shown while the copy from before an update is owed.
+const NO_BACKUP: &str = "Couldn't keep a copy of the stats from before this update";
+/// Starts the problem shown when a save failed (gone with the next save).
+const SAVE_FAILED: &str = "Couldn't save the stats";
+
+fn no_backup(error: &str) -> String {
+    format!("{NO_BACKUP} ({error}); stats aren't saved until it can be (a full disk?).")
 }
 
 fn named(stats: &mut super::Stats, n: &(String, Option<String>, DateTime<Utc>)) {
@@ -45,17 +74,53 @@ pub struct Incoming {
 
 impl Engine {
     pub fn open(path: PathBuf) -> Engine {
-        let (file, problem) = match StatsFile::load(&path) {
-            Loaded::Ok(f) => (f, None),
-            Loaded::Missing => (StatsFile::default(), None),
-            Loaded::Damaged { moved_to, error } => (
-                StatsFile::default(),
-                Some(match moved_to {
-                    Some(p) => format!("The stats file couldn't be read ({error}); it was kept as {} and the logs are read again.", p.display()),
-                    None => format!("The stats file couldn't be read ({error}); stats aren't saved until it can be."),
-                }),
-            ),
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Engine::with(path, StatsFile::default(), None, Gate::default()),
+            Err(e) => {
+                let problem = format!("The stats file couldn't be read ({e}); stats aren't saved until it can be.");
+                return Engine::with(path, StatsFile::default(), Some(problem), Gate { unread: true, owed: None });
+            }
         };
+        // First, before it's loaded or converted (even in memory): a copy
+        // of these bytes if another version saved them (an update can work
+        // the numbers out anew, or convert the file). Then loaded from the
+        // same bytes.
+        let from = super::backup::saved_by(&bytes);
+        let failed = match &from {
+            Some(v) => match super::backup::before_loading(&path, &bytes, v) {
+                super::backup::Backup::Failed(e) => Some(e),
+                _ => None,
+            },
+            None => None, // not JSON: set aside whole below
+        };
+        match StatsFile::parse(&bytes) {
+            Ok(file) => {
+                let mut gate = Gate::default();
+                let mut problem = None;
+                if let Some(e) = failed {
+                    problem = Some(no_backup(&e));
+                    gate.owed = Some((bytes, from.unwrap_or_default()));
+                }
+                Engine::with(path, file, problem, gate)
+            }
+            // Not a file this version can use: moved aside whole (that keeps
+            // its bytes as they are, copy or not), and the logs are read
+            // again.
+            Err(error) => match super::set_aside(&path) {
+                Some(p) => {
+                    let problem = format!("The stats file couldn't be read ({error}); it was kept as {} and the logs are read again.", p.display());
+                    Engine::with(path, StatsFile::default(), Some(problem), Gate::default())
+                }
+                None => {
+                    let problem = format!("The stats file couldn't be read ({error}); stats aren't saved until it can be.");
+                    Engine::with(path, StatsFile::default(), Some(problem), Gate { unread: true, owed: None })
+                }
+            },
+        }
+    }
+
+    fn with(path: PathBuf, file: StatsFile, problem: Option<String>, gate: Gate) -> Engine {
         Engine {
             path,
             file: Mutex::new(file),
@@ -65,15 +130,56 @@ impl Engine {
             pending: Mutex::new(vec![]),
             pending_remote: Mutex::new(vec![]),
             pending_names: Mutex::new(vec![]),
+            pending_resets: Mutex::new(vec![]),
+            gate: Mutex::new(gate),
+            problem_changed: AtomicBool::new(false),
         }
     }
 
-    /// A store filled with sample numbers (sample-data mode: no real log is read).
+    /// A store filled with sample numbers (sample-data mode: no real log is
+    /// read, and the real file is neither read nor copied).
     pub fn sample(path: PathBuf, me: &str, now: DateTime<Utc>) -> Engine {
-        let e = Engine::open(path);
-        *e.file.lock().unwrap() = super::demo::sample(me, now);
+        let e = Engine::with(path, super::demo::sample(me, now), None, Gate { unread: true, owed: None });
         *e.scanned_at.lock().unwrap() = Some(now);
         e
+    }
+
+    fn set_problem(&self, to: Option<String>) {
+        let mut p = self.problem.lock().unwrap();
+        if *p != to {
+            *p = to;
+            self.problem_changed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Take the problem away if it's one that starts so (it's over).
+    fn clear_problem(&self, starting: &str) {
+        let over = self.problem.lock().unwrap().as_deref().is_some_and(|p| p.starts_with(starting));
+        if over {
+            self.set_problem(None);
+        }
+    }
+
+    /// Whether the store may be saved over the file now: never if the file
+    /// couldn't be read; once the copy owed from before this update is made
+    /// (tried again here: space freed?).
+    fn may_save(&self) -> bool {
+        let mut gate = self.gate.lock().unwrap();
+        if gate.unread {
+            return false;
+        }
+        let Some((bytes, from)) = &gate.owed else { return true };
+        match super::backup::before_loading(&self.path, bytes, from) {
+            super::backup::Backup::Failed(e) => {
+                self.set_problem(Some(no_backup(&e)));
+                false
+            }
+            _ => {
+                gate.owed = None;
+                self.clear_problem(NO_BACKUP);
+                true
+            }
+        }
     }
 
     /// Read what's new in the logs and save. Returns how many replies were new.
@@ -86,6 +192,7 @@ impl Engine {
             self.pending.lock().unwrap().clear();
             self.pending_remote.lock().unwrap().clear();
             self.pending_names.lock().unwrap().clear();
+            self.pending_resets.lock().unwrap().clear();
             file.clone()
         };
         let mut resolver = Resolver::default();
@@ -101,6 +208,9 @@ impl Engine {
         for n in self.pending_names.lock().unwrap().drain(..) {
             named(&mut work.stats, &n);
         }
+        for r in self.pending_resets.lock().unwrap().drain(..) {
+            work.limits.note_free_resets(r);
+        }
         super::shares::work_out(&mut work.stats, &mut work.limits, now);
         // Merging into days and dropping detailed readings wait for a pass that
         // found nothing new: while a first read is still catching up, a
@@ -110,11 +220,11 @@ impl Engine {
             work.limits.prune(now);
         }
         // Saved only if the store loaded cleanly: a damaged file that couldn't
-        // be set aside is never written over.
-        let cant_save = self.problem.lock().unwrap().as_deref().is_some_and(|p| p.contains("aren't saved"));
-        if save && !cant_save {
-            if let Err(e) = work.save(&self.path) {
-                *self.problem.lock().unwrap() = Some(format!("Couldn't save the stats: {e}"));
+        // be set aside is never written over, nor one not yet copied.
+        if save && self.may_save() {
+            match work.save(&self.path) {
+                Ok(()) => self.clear_problem(SAVE_FAILED),
+                Err(e) => self.set_problem(Some(format!("{SAVE_FAILED}: {e}"))),
             }
         }
         {
@@ -128,6 +238,9 @@ impl Engine {
             }
             for n in self.pending_names.lock().unwrap().drain(..) {
                 named(&mut work.stats, &n);
+            }
+            for r in self.pending_resets.lock().unwrap().drain(..) {
+                work.limits.note_free_resets(r);
             }
             *file = work;
         }
@@ -143,6 +256,17 @@ impl Engine {
         for o in readings {
             file.limits.add(o.clone());
             pending.push(o);
+        }
+    }
+
+    /// Keep what the cards say about each account's free resets (to see
+    /// when one was used).
+    pub fn record_resets(&self, seen: Vec<ResetSeen>) {
+        let mut file = self.file.lock().unwrap();
+        let mut pending = self.pending_resets.lock().unwrap();
+        for r in seen {
+            file.limits.note_free_resets(r.clone());
+            pending.push(r);
         }
     }
 
@@ -290,6 +414,125 @@ mod tests {
         std::fs::write(&path, "garbage").unwrap();
         let damaged = Engine::open(path.clone());
         assert!(damaged.problem.lock().unwrap().as_deref().unwrap().contains("was kept as"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    fn quiet(d: &Path) -> (Sources, DateTime<Utc>) {
+        let home = d.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        (sources(&home, &[], &home.join(".codex"), None), DateTime::parse_from_rfc3339("2026-12-13T12:00:00Z").unwrap().with_timezone(&Utc))
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tknview-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("cfg")).unwrap();
+        d
+    }
+
+    fn copies(d: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(d.join("cfg").join(super::super::backup::DIR))
+            .map(|r| r.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_file_from_another_version_is_copied_before_anything_is_saved_over_it() {
+        let d = folder("backup");
+        let (src, now) = quiet(&d);
+        let path = d.join("cfg/stats.json");
+        // As a version before 0.1.7 saved it (it didn't say which).
+        let old = r#"{"version":2,"prices":0,"stats":{"slices":[]},"scan":{},"limits":{}}"#;
+        std::fs::write(&path, old).unwrap();
+        let blocker = d.join("cfg").join(super::super::backup::DIR);
+
+        // The copy can't be made (something in the way, like a full disk):
+        // the app says so and saves nothing over the file.
+        std::fs::write(&blocker, "in the way").unwrap();
+        let e = Engine::open(path.clone());
+        assert!(e.problem.lock().unwrap().as_deref().unwrap().starts_with(NO_BACKUP));
+        e.scan(&src, "pc", now, true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+
+        // Room again: the next pass makes the copy, of the bytes it loaded,
+        // then saves, and the window is told the problem is over.
+        std::fs::remove_file(&blocker).unwrap();
+        e.problem_changed.store(false, Ordering::Relaxed);
+        e.scan(&src, "pc", now, true);
+        assert_eq!(*e.problem.lock().unwrap(), None);
+        assert!(e.problem_changed.load(Ordering::Relaxed));
+        let made = copies(&d);
+        assert_eq!(made.len(), 1);
+        assert_eq!(std::fs::read_to_string(&made[0]).unwrap(), old);
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["app"], super::super::backup::APP);
+
+        // Opened again by the same version: no second copy.
+        let again = Engine::open(path.clone());
+        again.scan(&src, "pc", now, true);
+        assert_eq!((copies(&d).len(), again.problem.lock().unwrap().clone()), (1, None));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_or_used_is_never_saved_over() {
+        let d = folder("unread");
+        let (src, now) = quiet(&d);
+        // Can't be read at all (here: a folder where the file goes).
+        let path = d.join("cfg/stats.json");
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        let e = Engine::open(path.clone());
+        assert!(e.problem.lock().unwrap().as_deref().unwrap().contains("aren't saved"));
+        e.scan(&src, "pc", now, true);
+        assert!(path.join("inside").is_dir());
+        assert!(copies(&d).is_empty());
+        std::fs::remove_dir_all(&path).unwrap();
+
+        // A newer version's file this one can't use: moved aside whole, its
+        // bytes as they were, and a fresh store started.
+        let newer = r#"{"version":3,"app":"9.9.9","stats":{"slices":[]}}"#;
+        std::fs::write(&path, newer).unwrap();
+        let e = Engine::open(path.clone());
+        let problem = e.problem.lock().unwrap().clone().unwrap();
+        assert!(problem.contains("was kept as"), "{problem}");
+        let aside: Vec<PathBuf> = std::fs::read_dir(d.join("cfg")).unwrap().flatten().map(|x| x.path()).filter(|p| p.to_string_lossy().contains("damaged")).collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), newer);
+        let made = copies(&d); // and, being JSON from another version, copied first
+        assert_eq!((made.len(), std::fs::read_to_string(&made[0]).unwrap()), (1, newer.to_string()));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_until_a_save_works() {
+        let d = folder("savefail");
+        let (src, now) = quiet(&d);
+        let path = d.join("cfg/stats.json");
+        // The save writes `stats.tmp` first: a folder there makes it fail.
+        std::fs::create_dir_all(d.join("cfg/stats.tmp/x")).unwrap();
+        let e = Engine::open(path.clone());
+        e.scan(&src, "pc", now, true);
+        assert!(e.problem.lock().unwrap().as_deref().unwrap().starts_with(SAVE_FAILED));
+        std::fs::remove_dir_all(d.join("cfg/stats.tmp")).unwrap();
+        e.scan(&src, "pc", now, true);
+        assert_eq!(*e.problem.lock().unwrap(), None);
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn sample_data_never_reads_copies_or_saves_the_real_file() {
+        let d = folder("sample");
+        let (src, now) = quiet(&d);
+        let path = d.join("cfg/stats.json");
+        std::fs::write(&path, "{ damaged, from 0.0.1").unwrap();
+        let e = Engine::sample(path.clone(), "pc", now);
+        e.scan(&src, "pc", now, true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ damaged, from 0.0.1");
+        let left: Vec<String> = std::fs::read_dir(d.join("cfg")).unwrap().flatten().map(|x| x.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left, vec!["stats.json".to_string()]);
         let _ = std::fs::remove_dir_all(d);
     }
 }

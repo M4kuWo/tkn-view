@@ -457,13 +457,20 @@ pub fn apply(stats: &mut Stats, history: &mut History, remote: &mut Remote, m: &
             day: false,
         };
         let t = r.9;
+        // The cost is worked out here when this computer's price table has
+        // the model (a slice is one model's tokens, so it's exact): an older
+        // computer without that price can't undo it. Else, as sent.
+        let tokens = Tokens { input: t[0], output: t[1], cache_write_5m: t[2], cache_write_1h: t[3], cache_read: t[4], reasoning: t[5] };
+        let (cost, unpriced) = match super::prices::cost(&key.model, &tokens) {
+            Some(c) => (c, 0),
+            None => (r.7, r.8),
+        };
         let v = SliceValue {
             replies: r.6,
-            cost: r.7,
-            unpriced: r.8,
-            tokens: Tokens { input: t[0], output: t[1], cache_write_5m: t[2], cache_write_1h: t[3], cache_read: t[4], reasoning: t[5] },
-            week_share: 0.0,
-            session_share: 0.0,
+            cost,
+            unpriced,
+            tokens,
+            ..Default::default()
         };
         let e = stats.slices.entry(key).or_default();
         e.replies = e.replies.saturating_add(v.replies);
@@ -574,6 +581,32 @@ mod tests {
         assert_eq!(m.from, t("2026-12-05T12:00:00Z").timestamp());
         let sent = serde_json::to_string(&m).unwrap();
         assert!(!sent.contains("Secret") && !sent.contains("\"s1\""), "with titles off, titles and session ids stay here: {sent}");
+    }
+
+    #[test]
+    fn a_row_from_a_computer_without_that_price_gets_its_cost_worked_out_here() {
+        let now = t("2026-12-14T12:00:00Z");
+        let mut there = Stats::default();
+        let e = Event {
+            provider: "codex",
+            at: t("2026-12-14T10:05:00Z"),
+            key: "k".into(),
+            session: "s1".into(),
+            cwd: None,
+            project: None,
+            model: "gpt-6.2-sol".into(),
+            effort: None,
+            tokens: Tokens { input: 1_000_000, ..Default::default() },
+        };
+        there.add(&e, "acc", "laptop", &Project { id: "example.com/someone/app".into(), label: "app".into() });
+        // As an older version sends it: no price for Codex models.
+        there.slices.values_mut().for_each(|v| (v.cost, v.unpriced) = (0.0, 1));
+        let m = outgoing(&there, &History::default(), &Out { me: "laptop", name: "", shared: &shared(&["acc"]), tag_key: &K, hide: false, titles: false, now });
+        assert_eq!(m.rows.len(), 1);
+        let mut here = Stats::default();
+        assert!(apply(&mut here, &mut History::default(), &mut Remote::default(), &m, "pc", Some(&K), now));
+        let v = here.slices.values().next().unwrap();
+        assert_eq!((v.cost, v.unpriced), (2.0, 0));
     }
 
     #[test]

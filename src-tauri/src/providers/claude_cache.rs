@@ -52,6 +52,9 @@ pub fn read(file: &Path) -> Option<Reading> {
     }
     let observed_at = DateTime::from_timestamp_millis(cache["fetchedAtMs"].as_i64()?)?;
     let u = &cache["utilization"];
+    if let (Some(found), Some(log)) = (layout(u), crate::reqlog::path()) {
+        note_layout(&log.with_file_name(LAYOUTS), &found);
+    }
     Some(Reading {
         provider: "claude".into(),
         email,
@@ -64,6 +67,127 @@ pub fn read(file: &Path) -> Option<Reading> {
         extra: extra(u),
         remote: None,
     })
+}
+
+/// Blocks of the cache's `utilization` that are read above. Claude's free
+/// resets (`RESETS`, a 5-hour, full or model reset) have never been seen
+/// filled in: when that block is, its layout is written down once
+/// (`layout`), so its reader can be built from a real one rather than a
+/// guess; of other blocks not read yet, only their names. Only structure
+/// is written: field names (the user's choice: a name could in principle
+/// be someone's), kinds of value, and kind names from `WORDS`; never other
+/// text, numbers or amounts. The file stays on this computer.
+const KNOWN: [&str; 4] = ["five_hour", "seven_day", "extra_usage", "spend"];
+const RESETS: &str = "cedar_ember";
+const WORDS: [&str; 16] = [
+    "five_hour", "seven_day", "weekly", "session", "full", "model", "fable", "opus", "sonnet", "haiku", "available", "used", "expired",
+    "pending", "active", "none",
+];
+const LAYOUTS: &str = "claude-cache-layouts.jsonl";
+const LAYOUTS_MAX_BYTES: u64 = 64 * 1024;
+const LINE_MAX_BYTES: usize = 8 * 1024;
+const MAX_NODES: usize = 200;
+static LAYOUTS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn layout(u: &Value) -> Option<Value> {
+    use serde_json::json;
+    let blocks = u.as_object()?;
+    let unknown: std::collections::BTreeSet<String> = blocks
+        .iter()
+        .filter(|(k, v)| !KNOWN.contains(&k.as_str()) && *k != RESETS && !k.ends_with("_dollars") && !v.is_null())
+        .take(16)
+        .enumerate()
+        .map(|(i, (k, _))| name(k, i))
+        .collect();
+    let resets = blocks.get(RESETS).filter(|v| !v.is_null());
+    if resets.is_none() && unknown.is_empty() {
+        return None;
+    }
+    let mut nodes = 0;
+    let mut out = serde_json::Map::new();
+    if let Some(r) = resets {
+        out.insert(RESETS.into(), shape(r, 0, &mut nodes));
+    }
+    if !unknown.is_empty() {
+        out.insert("other blocks".into(), json!(unknown));
+    }
+    Some(Value::Object(out))
+}
+
+/// A field's name as written: as it is when it looks like one, else by
+/// its place (each kept apart).
+fn name(k: &str, i: usize) -> String {
+    let fits = k.len() <= 40 && k.starts_with(|c: char| c.is_ascii_alphabetic()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if fits { k.to_string() } else { format!("(name {})", i + 1) }
+}
+
+/// Kinds of value only; object members sorted (the same layout always
+/// writes the same text), lists by their first item.
+fn shape(v: &Value, depth: usize, nodes: &mut usize) -> Value {
+    use serde_json::json;
+    *nodes += 1;
+    if *nodes > MAX_NODES {
+        return json!("(more)");
+    }
+    match v {
+        Value::Object(m) if depth < 3 => {
+            let sorted: std::collections::BTreeMap<String, &Value> = m.iter().take(24).enumerate().map(|(i, (k, x))| (name(k, i), x)).collect();
+            let mut out = serde_json::Map::new();
+            for (k, x) in sorted {
+                if *nodes >= MAX_NODES {
+                    out.insert("(more)".into(), Value::Null);
+                    break;
+                }
+                out.insert(k, shape(x, depth + 1, nodes));
+            }
+            Value::Object(out)
+        }
+        Value::Array(a) if depth < 3 => match a.first() {
+            Some(_) if *nodes >= MAX_NODES => json!({ "list of": "(more)" }),
+            first => json!({ "list of": first.map_or(Value::Null, |x| shape(x, depth + 1, nodes)) }),
+        },
+        Value::Object(_) | Value::Array(_) => json!("(nested)"),
+        Value::Number(n) if n.is_i64() || n.is_u64() => json!("whole number"),
+        Value::Number(_) => json!("number"),
+        Value::String(t) if WORDS.contains(&t.as_str()) => json!(t),
+        Value::String(t) if DateTime::parse_from_rfc3339(t).is_ok() => json!("date"),
+        Value::String(_) => json!("text"),
+        Value::Bool(_) => json!("true or false"),
+        Value::Null => Value::Null,
+    }
+}
+
+/// Add a layout to the file unless it's there already, the file can't be
+/// read, or it would pass its size limit.
+fn note_layout(file: &Path, found: &Value) -> bool {
+    let line = serde_json::json!({ "seen": Utc::now().to_rfc3339(), "layout": found }).to_string();
+    if line.len() > LINE_MAX_BYTES {
+        return false;
+    }
+    let Ok(_held) = LAYOUTS_WRITE.lock() else { return false };
+    use std::io::{Read, Write};
+    // (Read no more than the file may hold: a bigger one is left alone.)
+    let mut bytes = vec![];
+    match std::fs::File::open(file) {
+        Ok(f) => {
+            if f.take(LAYOUTS_MAX_BYTES + 1).read_to_end(&mut bytes).is_err() {
+                return false;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let Ok(old) = String::from_utf8(bytes) else { return false };
+    // A last line cut short is ended first, so it can't swallow this one.
+    let lead = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
+    if (old.len() + lead.len() + line.len() + 1) as u64 > LAYOUTS_MAX_BYTES {
+        return false;
+    }
+    let seen = found.to_string();
+    if old.lines().any(|l| serde_json::from_str::<Value>(l).ok().is_some_and(|v| v["layout"].to_string() == seen)) {
+        return false;
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| write!(f, "{lead}{line}\n")).is_ok()
 }
 
 /// A money object as the cache writes it: `{amount_minor, exponent}`.
@@ -173,5 +297,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(r.session.unwrap().used_percent, 100.0);
         assert_eq!(r.extra.unwrap().spent, Some(0.0));
+    }
+
+    #[test]
+    fn only_the_free_reset_blocks_structure_is_written_down() {
+        let u = json!({
+            "five_hour": { "utilization": 40 },
+            "seven_day_dollars": 12.5,
+            "cedar_ember": { "available": 1, "kind": "five_hour", "expires_at": "2026-12-24T23:59:59Z",
+                "granted": 1_766_000_000, "owner": "alice", "customer_42": "private-project", "balance": "12345",
+                "money": { "amount_minor": 25, "exponent": 2 }, "note": "Happy holidays, someone@example.com",
+                "Odd Name!": true, "items": [{ "type": "full" }, { "type": "x" }] },
+            "nutmeg_42": { "secret": "alice" },
+            "empty_one": null
+        });
+        let found = layout(&u).unwrap();
+        assert_eq!(
+            found,
+            json!({
+                "cedar_ember": { "(name 10)": "true or false", "available": "whole number", "balance": "text", "customer_42": "text",
+                    "expires_at": "date", "granted": "whole number", "items": { "list of": { "type": "full" } }, "kind": "five_hour",
+                    "money": { "amount_minor": "whole number", "exponent": "whole number" }, "note": "text", "owner": "text" },
+                "other blocks": ["nutmeg_42"]
+            })
+        );
+        // Names are kept (the user's choice); values never are.
+        let text = found.to_string();
+        for private in ["alice", "private-project", "12345", "example.com", "Happy", "25", "1766", "secret"] {
+            assert!(!text.contains(private), "{private} in {text}");
+        }
+        // The same structure with other values and another key order: the same layout.
+        let again = json!({ "cedar_ember": { "kind": "five_hour", "available": 0, "expires_at": "2027-01-01T00:00:00Z", "granted": 1,
+            "owner": "bob", "customer_42": "x", "balance": "1", "money": { "exponent": 2, "amount_minor": 1 }, "note": "",
+            "Odd Name!": false, "items": [{ "type": "full" }] }, "nutmeg_42": {} });
+        assert_eq!(layout(&again).unwrap().to_string(), text);
+        // Nothing new: nothing to write down.
+        assert_eq!(layout(&json!({ "five_hour": {}, "seven_day": {}, "cedar_ember": null })), None);
+    }
+
+    #[test]
+    fn the_layouts_file_stays_small() {
+        // A wide, deep block stops at the node limit, and a line that would
+        // still be too long isn't written.
+        let wide: serde_json::Map<String, Value> =
+            (0..24).map(|i| (format!("field_{i}"), json!({ "a": { "b": [1] }, "c": { "d": [1] }, "e": { "f": [1] }, "g": { "h": [1] } }))).collect();
+        let found = layout(&json!({ "cedar_ember": wide })).unwrap();
+        let text = found.to_string();
+        assert!(text.contains("(more)"), "{text}");
+        assert!(text.len() < LINE_MAX_BYTES, "{}", text.len());
+
+        let dir = std::env::temp_dir().join(format!("tknview-layouts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(LAYOUTS);
+        let one = json!({ "cedar_ember": { "available": "whole number" } });
+        assert!(note_layout(&file, &one));
+        assert!(!note_layout(&file, &one), "the same layout is written once");
+        assert!(note_layout(&file, &json!({ "cedar_ember": { "left": "whole number" } })));
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 2);
+        // Too long for a line: not written.
+        assert!(!note_layout(&file, &json!({ "cedar_ember": { "x": "y".repeat(LINE_MAX_BYTES) } })));
+        // A last line cut short is ended first.
+        std::fs::write(&file, "{\"seen\":\"cut").unwrap();
+        assert!(note_layout(&file, &one));
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().nth(1).map(|l| l.contains("available")), Some(true));
+        // Full: nothing more, even a small line.
+        std::fs::write(&file, "x".repeat(LAYOUTS_MAX_BYTES as usize - 10)).unwrap();
+        assert!(!note_layout(&file, &json!({ "cedar_ember": { "more": "text" } })));
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), LAYOUTS_MAX_BYTES - 10);
+        // Bigger than it may be, or not UTF-8: left alone.
+        std::fs::write(&file, "x".repeat(LAYOUTS_MAX_BYTES as usize + 100)).unwrap();
+        assert!(!note_layout(&file, &json!({ "cedar_ember": { "more": "text" } })));
+        std::fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(!note_layout(&file, &json!({ "cedar_ember": { "more": "text" } })));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -137,6 +137,30 @@ test.describe("stats: share of the limit", () => {
     return s;
   }
 
+  test("after a free reset a window can use more than a limit's worth: the bar holds all of it", async ({ page }) => {
+    const s = windowed();
+    s.view.limit = { window: "weekly", used: 110, unattributed: 10, since: s.view.from };
+    s.view.projects[0].total.share = 60;
+    s.view.projects[1].total.share = 40;
+    await open(page, "stats.html", { stats: s });
+    await expect(page.locator(".summary .num")).toHaveText("110%");
+    const widths = await page.locator(".limitbar i").evaluateAll((els) => els.map((e) => e.style.width));
+    expect(widths).toEqual(["54.55%", "36.36%", "9.09%"]); // 60, 40 and 10 of 110, not past the bar's end
+    // In cost, the line under it names the window's own limit.
+    s.view.measure = "cost";
+    await open(page, "stats.html", { stats: s });
+    await expect(page.locator(".summary .sub")).toContainText("110% of the weekly limit");
+  });
+
+  test("a 5-hour window that ran out says so of the 5-hour limit, not in weekly limits", async ({ page }) => {
+    const s = windowed();
+    Object.assign(s.view, { measure: "cost", limit: { window: "session", used: 100, unattributed: 0, since: s.view.from } });
+    await page.addInitScript(() => localStorage.setItem("stats-range", "session"));
+    await open(page, "stats.html", { stats: s });
+    await expect(page.locator(".summary .sub")).toContainText("100% of the 5-hour limit");
+    await expect(page.locator(".summary .sub")).not.toContainText("limits' worth");
+  });
+
   test("the window's used % leads; each project shows its share; Unattributed is always shown", async ({ page }) => {
     await open(page, "stats.html", { stats: windowed() });
     await expect(page.locator(".summary .num")).toHaveText("62%");
@@ -410,6 +434,30 @@ test.describe("stats: plans, Unattributed and old sessions", () => {
     await expect(page.locator(".chart .planmark text")).toHaveText("max");
     await expect(page.locator(".chart .planmark title")).toHaveText(/^Plan: pro → max, /);
     await expect(page.locator(".stats-foot")).toContainText("After a plan change, a percent is of a different limit.");
+  });
+
+  test("a free reset used and a raised limit are marked lines, and the reset is said in the summary", async ({ page }) => {
+    const s = stats();
+    s.view.marks = [
+      { at: s.view.chart.buckets[1].start, kind: "reset", five_hour: true, weekly: true },
+      { at: s.view.chart.buckets[2].start, kind: "raised", five_hour: false, weekly: true },
+    ];
+    await open(page, "stats.html", { stats: s });
+    await expect(page.locator(".chart .limitmark")).toHaveCount(2);
+    await expect(page.locator(".chart .limitmark.reset text")).toHaveText("reset");
+    await expect(page.locator(".chart .limitmark.reset title")).toHaveText(/^Free reset used, .*: the 5-hour and weekly limits started over$/);
+    await expect(page.locator(".chart .limitmark.raised title")).toHaveText(/^Limit raised, .*: usage started over$/);
+    await expect(page.locator(".summary .resets-used")).toHaveText(/^Free reset used, .*: the 5-hour and weekly limits started over\.$/);
+    // Seen from the usage alone: said so.
+    s.view.marks = [{ at: s.view.chart.buckets[1].start, kind: "reset", guessed: true, five_hour: false, weekly: true }];
+    await open(page, "stats.html", { stats: s });
+    await expect(page.locator(".summary .resets-used")).toContainText("the weekly limit started over (seen from the usage alone: the count of free resets wasn't read then)");
+  });
+
+  test("without resets or raises there are no such lines", async ({ page }) => {
+    await open(page, "stats.html", { stats: stats() });
+    await expect(page.locator(".chart .limitmark")).toHaveCount(0);
+    await expect(page.locator(".summary .resets-used")).toHaveCount(0);
   });
 
   test("replies after a break that got their share by estimate are said under Outside TKN View", async ({ page }) => {

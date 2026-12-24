@@ -6,7 +6,7 @@
 //! spreadsheet or CSV; the PDF is drawn by report.html from the same data.
 //! Pure, so it is tested without the app.
 
-use super::limits::{History, Window, WindowSummary, FULL};
+use super::limits::{History, ResetUsed, Window, WindowSummary, FULL};
 use super::view::{self, Bucket, Measure, Query, Range, Total, View};
 use super::{Stats, Tokens, SLICE_MINUTES, UNATTRIBUTED};
 use crate::model::Extra;
@@ -211,6 +211,9 @@ pub struct WeekRow {
     /// When it ran out, if known.
     pub full_at: Option<DateTime<Utc>>,
     pub raised_at: Option<DateTime<Utc>>,
+    /// Free resets used in the week.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resets_used: Vec<ResetUsed>,
     /// Began before the first day asked for / still going.
     pub before: bool,
     pub current: bool,
@@ -316,11 +319,7 @@ fn limit_spans(history: &History, provider: &str, account: &str, now: DateTime<U
     for kind in [Window::Session, Window::Weekly] {
         for w in history.windows_of(provider, account, kind) {
             let Some(full) = w.full_at else { continue };
-            let end = match w.raised_at {
-                Some(r) if r > full => r,
-                _ => w.resets_at,
-            }
-            .min(now);
+            let end = w.room_after(full).min(now);
             if end > full {
                 spans.push((full, end));
             }
@@ -462,9 +461,10 @@ fn account(stats: &Stats, history: &History, req: &Request, a: &Account, ctx: &C
             start: w.start,
             resets_at: w.resets_at,
             used: w.used,
-            ran_out: w.used >= FULL,
+            ran_out: ran_out(w),
             full_at: w.full_at,
             raised_at: w.raised_at,
+            resets_used: w.resets_used.clone(),
             before: w.start < ctx.from,
             current: w.resets_at > ctx.now,
             past_limit: cost_in(stats, a.provider, a.id, &spans, w.start, w.resets_at),
@@ -474,15 +474,11 @@ fn account(stats: &Stats, history: &History, req: &Request, a: &Account, ctx: &C
     let mut five_hour = FiveHour::default();
     for w in windows(history, a.provider, a.id, Window::Session, ctx.from, ctx.to) {
         five_hour.windows += 1;
-        if w.used >= FULL {
+        if ran_out(w) {
             five_hour.ran_out += 1;
         }
         if let Some(full) = w.full_at {
-            let end = match w.raised_at {
-                Some(r) if r > full => r,
-                _ => w.resets_at,
-            }
-            .min(ctx.now);
+            let end = w.room_after(full).min(ctx.now);
             five_hour.at_limit_minutes += overlap((full, end), (ctx.from, ctx.to)).num_minutes();
         }
     }
@@ -643,6 +639,13 @@ pub fn file_name(app: &str, labels: &[&str], from: &str, to: &str, format: Forma
     format!("{app} report{who} - {dates}.{}", format.extension())
 }
 
+/// The window ran out: the time it did, or (a window summed up before
+/// 0.1.6 kept that) all of a limit used with no free reset in it. With a
+/// free reset, more than a limit's worth can be used without running out.
+fn ran_out(w: &WindowSummary) -> bool {
+    w.full_at.is_some() || (w.resets_used.is_empty() && w.used >= FULL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::project::Project as P;
@@ -737,6 +740,21 @@ mod tests {
         let extra = Extra { enabled: true, currency: "USD".into(), spent: Some(12.5), ..Default::default() };
         let acc = Account { id: "acc", label: "Work", provider: "claude", session_resets: None, weekly_resets: None, extra: Some(&extra) };
         build(s, h, r, &[acc], &ctx, false)
+    }
+
+    #[test]
+    fn a_window_ran_out_when_it_was_full_or_as_an_old_summary_says_but_not_for_a_reset_used() {
+        let w = |used: f64, full: Option<&str>, reset: bool| WindowSummary {
+            provider: "codex".into(), account: "a".into(), window: Window::Weekly,
+            start: t("2026-12-07T00:00:00Z"), resets_at: t("2026-12-14T00:00:00Z"),
+            used, unattributed: 0.0, estimated: 0.0, readings: 9, plan: None, full_at: full.map(t), raised_at: None,
+            resets_used: if reset { vec![ResetUsed { at: t("2026-12-10T00:00:00Z"), guessed: false }] } else { vec![] }, ended_at: None,
+        };
+        assert!(ran_out(&w(100.0, Some("2026-12-09T00:00:00Z"), false)));
+        assert!(ran_out(&w(100.0, None, false)), "summed up before 0.1.6 kept when");
+        assert!(!ran_out(&w(110.0, None, true)), "60 before a free reset and 50 after it");
+        assert!(ran_out(&w(150.0, Some("2026-12-09T00:00:00Z"), true)));
+        assert!(!ran_out(&w(80.0, None, false)));
     }
 
     #[test]

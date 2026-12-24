@@ -129,7 +129,16 @@ folder in Settings (*Another Claude login on this computer*).
 
 **Why is a share marked ≈?** The providers report the limit as a whole;
 TKN View splits each rise between the replies made in between, so a
-project's share is an estimate.
+project's share is an estimate. Stats keeps time in quarter hours, so it
+can be off by a little where a limit resets partway through one.
+Computers that sync work out the same split, except for days one of them
+missed: while it was away for more than 8 days, or before it joined. The
+limits left on the cards come straight from Claude and Codex.
+
+**Is my Stats history safe across updates?** Before a new version first
+opens Stats, it keeps a copy of your history exactly as the previous
+version left it (the newest three, in a `backups` folder next to
+`stats.json`), so nothing an update does to it is lost for good.
 
 **Does it work with the Claude desktop app or claude.ai?** It can't read
 them: see [Is it for you?](#is-it-for-you)

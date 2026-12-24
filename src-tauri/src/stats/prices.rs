@@ -1,6 +1,10 @@
 //! List prices, for the estimated cost shown in Stats. Dollars per million
 //! tokens. An estimate only: subscriptions don't bill per token, and a model
 //! missing from this table gets no cost at all (never a guessed one).
+//! Codex models: OpenAI's standard prices for requests up to 272K input
+//! tokens (longer ones cost more per token; a slice can't tell them apart,
+//! so they're counted at these). Codex logs one count of cache writes:
+//! priced as OpenAI's 30-minute writes.
 
 use super::Tokens;
 
@@ -36,9 +40,15 @@ const TABLE: &[(&str, Price)] = &[
     ("claude-sonnet-4-6", p(3.0, 15.0, 3.75, 6.0, 0.30)),
     ("claude-haiku-5-5", p(0.10, 0.50, 0.125, 0.20, 0.01)),
     ("claude-haiku-4-5", p(1.0, 5.0, 1.25, 2.0, 0.10)),
+    // OpenAI (Codex): input, output, 30-minute write, 12-hour write, cached input.
+    ("gpt-6.3-astra", p(8.0, 40.0, 10.0, 20.0, 0.40)),
+    ("gpt-6.2-astra", p(8.0, 40.0, 10.0, 20.0, 0.40)),
+    ("gpt-6.2-sol", p(2.0, 10.0, 2.5, 5.0, 0.10)),
+    // (No write price listed: writes are billed as input.)
+    ("gpt-5.3-codex", p(1.75, 14.0, 1.75, 1.75, 0.175)),
 ];
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The model id without what Claude Code adds to it: a context suffix
 /// ("[1m]") or a snapshot date ("-20251001").
@@ -87,7 +97,10 @@ mod tests {
         assert_eq!(price("claude-opus-5-5[1m]").unwrap().input, 4.0);
         // "claude-opus-5" must not match "claude-opus-5-5"'s price or the reverse
         assert_ne!(price("claude-opus-5"), price("claude-opus-5-5"));
-        assert!(price("gpt-6.2-sol").is_none());
+        assert_eq!(price("gpt-6.2-sol").unwrap().cache_read, 0.10);
+        assert_eq!(price("GPT-6.3-Astra").unwrap().output, 40.0);
+        assert!(price("gpt-6.3-sol").is_none()); // newer than the table
+        assert!(price("gpt-6.2").is_none());
         assert!(price("<synthetic>").is_none());
         assert!(price("claude-opus-55").is_none());
         assert!(price("claude-opus-5-6").is_none()); // newer than the table: no price, not Opus 5's
@@ -99,6 +112,8 @@ mod tests {
         let t = Tokens { input: 1_000_000, output: 1_000_000, cache_write_5m: 1_000_000, cache_write_1h: 1_000_000, cache_read: 1_000_000, reasoning: 500_000 };
         // 4 + 20 + 5 + 8 + 0.20; reasoning is inside output
         assert!((cost("claude-opus-5-5", &t).unwrap() - 37.2).abs() < 1e-9);
-        assert_eq!(cost("gpt-6.2-sol", &t), None);
+        // 2 + 10 + 2.5 + 5 + 0.10
+        assert!((cost("gpt-6.2-sol", &t).unwrap() - 19.6).abs() < 1e-9);
+        assert_eq!(cost("gpt-unknown", &t), None);
     }
 }

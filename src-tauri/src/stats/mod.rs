@@ -3,6 +3,7 @@
 //! (never their logins), kept as 15-minute slices in the app's own folder so
 //! history outlives the tools' log cleanup. Prompt text is never stored.
 
+pub mod backup;
 pub mod claude_logs;
 pub mod codex_logs;
 pub mod demo;
@@ -140,6 +141,15 @@ pub struct SliceValue {
     pub week_share: f64,
     #[serde(default, skip_serializing_if = "is_zero_f")]
     pub session_share: f64,
+    /// Of the shares above, the part that belongs to a window ending inside
+    /// this slice (a reset at 10:07 puts two windows in the 10:00 slice):
+    /// so working out one window never takes away the other's part, and a
+    /// window's own view takes only its own. Only in 15-minute slices: a
+    /// merged day keeps the sum.
+    #[serde(default, skip_serializing_if = "is_zero_f")]
+    pub week_before: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f")]
+    pub session_before: f64,
 }
 
 fn is_zero_f(x: &f64) -> bool {
@@ -381,6 +391,9 @@ fn merge(into: &mut SliceValue, v: &SliceValue) {
 #[serde(default)]
 pub struct StatsFile {
     pub version: u32,
+    /// The app version that saved it last (empty before 0.1.7): another
+    /// version's file is copied before it's read (`backup`).
+    pub app: String,
     /// The price table the costs were worked out with (`prices::VERSION`).
     pub prices: u32,
     pub stats: Stats,
@@ -394,6 +407,9 @@ pub struct StatsFile {
 /// summaries and plans.
 pub const FILE_VERSION: u32 = 2;
 
+/// What reading the file gave (tests: the app opens it through
+/// `Engine::open`, which copies it first when another version saved it).
+#[cfg(test)]
 #[derive(Debug)]
 pub enum Loaded {
     Missing,
@@ -403,40 +419,52 @@ pub enum Loaded {
 }
 
 impl StatsFile {
+    #[cfg(test)]
     pub fn load(path: &Path) -> Loaded {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded::Missing,
             Err(e) => return Loaded::Damaged { moved_to: None, error: e.to_string() },
         };
-        match serde_json::from_str::<StatsFile>(&text) {
+        match StatsFile::parse(&bytes) {
+            Ok(f) => Loaded::Ok(f),
+            Err(error) => Loaded::Damaged { moved_to: set_aside(path), error },
+        }
+    }
+
+    /// The store in these bytes, in memory only (the file isn't touched).
+    /// Err: not a file this version can use.
+    pub fn parse(bytes: &[u8]) -> Result<StatsFile, String> {
+        match serde_json::from_slice::<StatsFile>(bytes) {
             Ok(mut f) if f.version == FILE_VERSION => {
                 if f.prices != prices::VERSION {
                     f.stats.reprice();
                     f.prices = prices::VERSION;
                 }
-                Loaded::Ok(f)
+                Ok(f)
             }
             // Version 1 merged days without sessions or shares: read the
             // logs again (those still there); keep the card readings, which
             // can't be read again.
-            Ok(f) if f.version == 1 => Loaded::Ok(StatsFile { limits: f.limits, ..StatsFile::default() }),
-            Ok(f) => Loaded::Damaged { moved_to: set_aside(path), error: format!("unknown version {}", f.version) },
-            Err(e) => Loaded::Damaged { moved_to: set_aside(path), error: e.to_string() },
+            Ok(f) if f.version == 1 => Ok(StatsFile { limits: f.limits, ..StatsFile::default() }),
+            Ok(f) => Err(format!("unknown version {}", f.version)),
+            Err(e) => Err(e.to_string()),
         }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let mut out = self.clone();
         out.version = FILE_VERSION;
+        out.app = backup::APP.to_string();
         out.prices = prices::VERSION;
         write_atomic(path, &serde_json::to_string(&out).map_err(|e| e.to_string())?)
     }
 }
 
-/// Move a damaged file out of the way under a name not yet taken; if it
-/// can't be moved, `None` (and the caller must not write over it).
-fn set_aside(path: &Path) -> Option<std::path::PathBuf> {
+/// Move a damaged file out of the way under a name not yet taken (its
+/// bytes kept as they are); if it can't be moved, `None` (and the caller
+/// must not write over it).
+pub fn set_aside(path: &Path) -> Option<std::path::PathBuf> {
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
     (0..100)
         .map(|i| path.with_extension(format!("damaged-{stamp}-{i}.json")))
@@ -476,7 +504,15 @@ mod slices_as_list {
         let v: Vec<Entry> = Vec::deserialize(d)?;
         let mut m = BTreeMap::new();
         for e in v {
-            super::merge(m.entry(e.key).or_default(), &e.value);
+            let detailed = !e.key.day;
+            let into = m.entry(e.key).or_default();
+            super::merge(into, &e.value);
+            // A 15-minute slice keeps which part is the window's that ends
+            // in it (without it, a restart counted that part again).
+            if detailed {
+                into.week_before += e.value.week_before;
+                into.session_before += e.value.session_before;
+            }
         }
         Ok(m)
     }
@@ -523,7 +559,7 @@ mod tests {
     #[test]
     fn a_model_without_a_price_is_counted_but_costs_nothing() {
         let mut s = Stats::default();
-        s.add(&ev("2026-12-13T10:01:00Z", "gpt-6.2-sol", 500, 20), "a1", "pc", &proj("p"));
+        s.add(&ev("2026-12-13T10:01:00Z", "gpt-not-in-the-table", 500, 20), "a1", "pc", &proj("p"));
         let v = s.slices.values().next().unwrap();
         assert_eq!((v.replies, v.unpriced, v.tokens.input, v.cost), (1, 1, 500, 0.0));
     }
@@ -634,7 +670,8 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(std::fs::read_to_string(aside).unwrap(), "{ not json"); // kept, not overwritten
         std::fs::write(&path, r#"{"version":99,"stats":{"slices":[]},"scan":{},"limits":{}}"#).unwrap();
-        let Loaded::Damaged { moved_to: Some(second), .. } = StatsFile::load(&path) else { panic!() };
+        let Loaded::Damaged { moved_to: Some(second), error } = StatsFile::load(&path) else { panic!() };
+        assert_eq!(error, "unknown version 99");
         assert!(second.exists()); // a second damaged file doesn't replace the first
         let _ = std::fs::remove_dir_all(dir);
     }

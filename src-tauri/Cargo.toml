@@ -1,6 +1,6 @@
 [package]
 name = "tknview"
-version = "0.1.6"
+version = "0.1.7"
 description = "Menu bar / tray monitor for AI subscription usage limits"
 edition = "2021"
 

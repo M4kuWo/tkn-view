@@ -34,7 +34,7 @@ function report(over = {}, account = {}) {
       all_projects: 2,
       shown_part: null,
       outside: 70,
-      weeks: [{ start: t("2026-12-01T00:00:00Z"), resets_at: t("2026-12-08T00:00:00Z"), used: 100, ran_out: true, full_at: t("2026-12-05T10:00:00Z"), raised_at: t("2026-12-06T09:00:00Z"), before: false, current: false, past_limit: 8 }],
+      weeks: [{ start: t("2026-12-01T00:00:00Z"), resets_at: t("2026-12-08T00:00:00Z"), used: 100, ran_out: true, full_at: t("2026-12-05T10:00:00Z"), raised_at: t("2026-12-06T09:00:00Z"), resets_used: [{ at: t("2026-12-03T11:00:00Z") }, { at: t("2026-12-04T11:00:00Z"), guessed: true }], before: false, current: false, past_limit: 8 }],
       weekly_ran_out: 1,
       five_hour: { windows: 1, ran_out: 1, at_limit_minutes: 120 },
       past_limit: 8,
@@ -71,6 +71,8 @@ test.describe("report page", () => {
     await expect(week).toContainText("100%");
     await expect(week).toContainText("2 d 14 h early");
     await expect(week).toContainText("Limit raised");
+    await expect(week.locator(".tag.reset")).toHaveText([/^Free reset used /, /^Free reset used .*\(estimated\)$/]);
+    await expect(page.locator("svg.chart text", { hasText: "free reset used" })).toHaveCount(2);
     await expect(page.locator(".line")).toHaveText("5-hour limit: ran out 1 time in 1 window, 2 h at the limit in all.");
     await expect(page.locator("svg.chart text", { hasText: "ran out" })).toHaveCount(1);
     await expect(page.locator(".legend span")).toHaveText(["work", "home", "Outside TKN View"]);
