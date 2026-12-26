@@ -251,6 +251,16 @@ pub struct View {
     pub plan: Option<String>,
     /// Free resets used and limits raised in the range, oldest first.
     pub marks: Vec<LimitMark>,
+    /// A window with merged days that don't say which window their share
+    /// belongs to (merged by 0.1.8 or earlier) while another window touches
+    /// that day too: that share is left out of its projects and the chart,
+    /// so they show less than it used.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub days_unsplit: bool,
+    /// A window holding part of a day older than 35 days (kept whole): its
+    /// replies, tokens and cost count all of that day.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub whole_days: bool,
 }
 
 /// Projects with their own colour in the chart.
@@ -429,23 +439,50 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
     // quarter hour it shares with the window before or after it (a reset
     // inside the slice): the part of the window ending inside a slice is
     // its `*_before`.
+    // A merged day takes this window's own part of it (`SliceValue::week_parts`):
+    // it holds several 5-hour windows, and two weeks where one ends that
+    // day. What a day doesn't place in a window (merged by 0.1.8 or
+    // earlier) is this window's only where that's clear; else it's left
+    // out, and said.
     let own = b.window.as_ref().map(|(_, s)| (b.from, s.as_ref().map(|s| s.end()).filter(|e| *e == b.to)));
-    let share_of = |k: &SliceKey, v: &SliceValue| {
-        let (all, before) = match kind {
-            Window::Session => (v.session_share, v.session_before),
-            Window::Weekly => (v.week_share, v.week_before),
+    // (this window's share of a slice; of a merged day, also what isn't placed)
+    let share_and_unplaced = |k: &SliceKey, v: &SliceValue| -> (f64, f64) {
+        let (all, before, parts) = match kind {
+            Window::Session => (v.session_share, v.session_before, &v.session_parts),
+            Window::Weekly => (v.week_share, v.week_before, &v.week_parts),
         };
-        let inside = |t: DateTime<Utc>| !k.day && k.start < t && t < k.start + slice_len();
-        match own {
+        if k.day {
+            if b.window.is_none() {
+                return (all, 0.0);
+            }
+            let this = |s: DateTime<Utc>| (s - b.from).abs() <= Duration::minutes(1);
+            let mine: f64 = parts.iter().filter(|(s, _)| this(*s)).map(|(_, x)| x).sum();
+            let placed: f64 = parts.iter().map(|(_, x)| x).sum();
+            let rest = (all - placed).max(0.0);
+            // What isn't placed is this window's when the day is all inside
+            // it, or no other window of its kind touches the day; a part
+            // placed in another window (two overlapping) never is.
+            let next = k.start + Duration::days(1);
+            let whole = k.start >= b.from && next <= b.to;
+            let alone = whole || !history.windows_of(&k.provider, &k.account, kind).any(|s| s.start < next && s.end() > k.start && !this(s.start));
+            return if alone { (mine + rest, 0.0) } else { (mine, rest) };
+        }
+        let inside = |t: DateTime<Utc>| k.start < t && t < k.start + slice_len();
+        let x = match own {
             Some((_, Some(end))) if inside(end) => before,
             Some((from, _)) if inside(from) => (all - before).max(0.0),
             _ => all,
-        }
+        };
+        (x, 0.0)
     };
+    let share_of = |k: &SliceKey, v: &SliceValue| share_and_unplaced(k, v).0;
     let mut unmatched = 0;
     let mut items: Vec<(&SliceKey, &SliceValue)> = vec![];
-    let mut unattributed = 0.0;
     let mut lost: Vec<(&SliceKey, &SliceValue)> = vec![];
+    let mut unplaced = 0.0;
+    // A window holding part of a merged day: its replies, tokens and cost
+    // count all of that day (the day's times are gone).
+    let mut whole_days = false;
     for (k, v) in &stats.slices {
         if k.provider != q.provider || !in_range(k, b.from, b.to) {
             continue;
@@ -455,8 +492,9 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
                 unmatched += v.replies;
             }
         } else if k.account == q.account {
+            unplaced += share_and_unplaced(k, v).1;
+            whole_days |= k.day && b.window.is_some() && !(k.start >= b.from && k.start + Duration::days(1) <= b.to);
             if k.project == UNATTRIBUTED {
-                unattributed += share_of(k, v);
                 lost.push((k, v));
             } else if q.only.is_some_and(|only| !only.contains(&k.project)) {
                 continue;
@@ -465,6 +503,7 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
             }
         }
     }
+    let unattributed: f64 = lost.iter().map(|(k, v)| share_of(k, v)).sum();
 
     // The limit: a window's own summary, else what the range's slices used.
     let since = history.windows_of(q.provider, q.account, kind).map(|s| s.start).min();
@@ -651,6 +690,8 @@ pub fn build(stats: &Stats, history: &History, q: &Query) -> View {
         plans,
         plan,
         marks,
+        days_unsplit: unplaced > 1e-9,
+        whole_days,
     }
 }
 
@@ -867,7 +908,7 @@ mod tests {
             add(&mut s, &format!("2026-12-1{}T10:00:00Z", i % 3), "acc", "pc", &format!("h/o/{p}={p}"), p, "claude-opus-5-5", 1_000_000 * (6 - i as u64));
         }
         add(&mut s, "2026-09-02T10:00:00Z", "acc", "pc", "h/o/a=a", "old", "claude-opus-5-5", 1_000_000);
-        s.compact(t("2026-12-13T12:00:00Z")); // September becomes a UTC day
+        s.compact(t("2026-12-13T12:00:00Z"), &History::default()); // September becomes a UTC day
         let mut q = query(Range::Days(30), &names);
         q.measure = Measure::Cost;
         let v = build(&s, &History::default(), &q);
@@ -926,4 +967,190 @@ mod tests {
         // The slice itself holds both (a range of dates takes it whole).
         assert_eq!(s.slices.values().filter(|v| v.replies > 0).map(|v| v.session_share).sum::<f64>(), 7.0);
     }
+
+    fn summary(w: Window, start: &str, resets: &str, used: f64) -> WindowSummary {
+        WindowSummary {
+            provider: "claude".into(),
+            account: "acc".into(),
+            window: w,
+            start: t(start),
+            resets_at: t(resets),
+            used,
+            unattributed: 0.0,
+            estimated: 0.0,
+            readings: 2,
+            plan: None,
+            full_at: None,
+            raised_at: None,
+            resets_used: vec![],
+            ended_at: None,
+        }
+    }
+
+    /// A reply at `at` with the shares `shares` worked out for it.
+    fn shared(s: &mut Stats, at: &str, project: &str, week: f64, week_before: f64, session: f64) {
+        add(s, at, "acc", "pc", project, "s1", "claude-opus-5-5", 1_000_000);
+        let id = project.split_once('=').unwrap().0;
+        let v = s.slices.iter_mut().find(|(k, _)| k.start == super::super::slice_start(t(at)) && k.project == id).unwrap().1;
+        (v.week_share, v.week_before, v.session_share) = (week, week_before, session);
+    }
+
+    #[test]
+    fn an_old_week_takes_only_its_own_part_of_a_merged_day() {
+        // Weeks reset Thursdays at 07:07: Oct 1 holds the end of one week
+        // (3 + 3 of app's 8) and the start of the next (2 of app, 4 of web).
+        let names = HashMap::new();
+        let mut s = Stats::default();
+        let mut h = History::default();
+        h.set_window(summary(Window::Weekly, "2026-09-24T07:07:00Z", "2026-10-01T07:07:00Z", 10.0));
+        h.set_window(summary(Window::Weekly, "2026-10-01T07:07:00Z", "2026-10-08T07:07:00Z", 6.0));
+        shared(&mut s, "2026-09-30T10:00:00Z", "h/o/app=app", 4.0, 0.0, 0.0);
+        shared(&mut s, "2026-10-01T06:00:00Z", "h/o/app=app", 3.0, 0.0, 0.0);
+        shared(&mut s, "2026-10-01T07:00:00Z", "h/o/app=app", 5.0, 3.0, 0.0); // the reset inside: 3 before, 2 after
+        shared(&mut s, "2026-10-01T09:00:00Z", "h/o/web=web", 4.0, 0.0, 0.0);
+        s.compact(t("2026-12-13T12:00:00Z"), &h);
+        assert!(s.slices.keys().all(|k| k.day));
+        let mut q = query(Range::Week, &names);
+        let shares = |v: &View| v.projects.iter().map(|p| (p.label.clone(), p.total.share.unwrap())).collect::<Vec<_>>();
+        q.back = 2;
+        let first = build(&s, &h, &q);
+        assert_eq!((first.from, first.limit.as_ref().unwrap().used), (t("2026-09-24T07:07:00Z"), 10.0));
+        assert_eq!(shares(&first), vec![("app".to_string(), 10.0), ("web".to_string(), 0.0)]);
+        assert!(!first.days_unsplit);
+        q.back = 1;
+        let second = build(&s, &h, &q);
+        assert_eq!(shares(&second), vec![("web".to_string(), 4.0), ("app".to_string(), 2.0)]);
+        assert!(!second.days_unsplit);
+        // Its cost counts all of Oct 1, and says so.
+        assert!(first.whole_days && second.whole_days);
+        // A range of dates takes the day whole.
+        q.range = Range::Custom(t("2026-10-01T00:00:00Z"), t("2026-10-02T00:00:00Z"));
+        let days = build(&s, &h, &q);
+        assert_eq!((days.total.share, days.whole_days), (Some(12.0), false));
+        // Days merged before they kept their windows (0.1.8): a day the week
+        // holds whole still counts; one at its edge is left out, and said.
+        for v in s.slices.values_mut() {
+            v.week_parts.clear();
+        }
+        q.range = Range::Week;
+        let second = build(&s, &h, &q);
+        assert_eq!((second.total.share, second.days_unsplit), (Some(0.0), true));
+        q.back = 2;
+        let first = build(&s, &h, &q);
+        assert_eq!((first.total.share, first.days_unsplit), (Some(4.0), true)); // never more than it used
+    }
+
+    #[test]
+    fn old_5_hour_windows_each_take_their_own_part_of_merged_days() {
+        // Oct 1 (UTC): 4 points nobody's replies explain (01:00-06:00), app's
+        // 12 (10:00-15:00), then a window across midnight: app 1 before it,
+        // web 5 after it. Worked out while detailed, then merged into days.
+        let names = HashMap::new();
+        let mut s = Stats::default();
+        let mut h = History::default();
+        let (a, b, c) = ("2026-10-01T06:00:00Z", "2026-10-01T15:00:00Z", "2026-10-02T03:00:00Z");
+        for (at, used, resets) in [
+            ("2026-10-01T02:00:00Z", 0.0, a),
+            ("2026-10-01T02:10:00Z", 4.0, a),
+            ("2026-10-01T11:00:00Z", 0.0, b),
+            ("2026-10-01T11:10:00Z", 12.0, b),
+            ("2026-10-01T23:00:00Z", 0.0, c),
+            ("2026-10-01T23:10:00Z", 1.0, c),
+            ("2026-10-02T01:00:00Z", 1.0, c),
+            ("2026-10-02T01:10:00Z", 6.0, c),
+        ] {
+            reading(&mut h, at, used, Window::Session, resets, None);
+        }
+        add(&mut s, "2026-10-01T11:05:00Z", "acc", "pc", "h/o/app=app", "s1", "claude-opus-5-5", 1_000_000);
+        add(&mut s, "2026-10-01T23:05:00Z", "acc", "pc", "h/o/app=app", "s1", "claude-opus-5-5", 1_000_000);
+        add(&mut s, "2026-10-02T01:05:00Z", "acc", "pc", "h/o/web=web", "s2", "claude-opus-5-5", 1_000_000);
+        let now = t("2026-12-13T12:00:00Z");
+        shares::work_out(&mut s, &mut h, now);
+        s.compact(now, &h);
+        h.prune(now);
+        assert!(s.slices.keys().all(|k| k.day));
+        // Another scan, another merge, and a restart change nothing.
+        let kept = s.clone();
+        shares::work_out(&mut s, &mut h, now);
+        s.compact(now, &h);
+        assert_eq!(s.slices, kept.slices);
+        let file = crate::stats::StatsFile { stats: s, ..Default::default() };
+        let s = serde_json::from_str::<crate::stats::StatsFile>(&serde_json::to_string(&file).unwrap()).unwrap().stats;
+        let h: History = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
+        let mut s = s;
+        let mut q = query(Range::Session, &names);
+        let shares = |v: &View| v.projects.iter().map(|p| (p.label.clone(), p.total.share.unwrap())).collect::<Vec<_>>();
+        let chart = |v: &View| v.chart.buckets.iter().map(|b| b.total).sum::<f64>();
+        let near = |x: f64, y: f64| (x - y).abs() < 1e-9;
+        // The window of outside use: only Unattributed (app's day is there,
+        // its replies too, with no share of this window).
+        q.back = 3;
+        let first = build(&s, &h, &q);
+        let l = first.limit.as_ref().unwrap();
+        assert_eq!((first.from, l.used, l.unattributed), (t("2026-10-01T01:00:00Z"), 4.0, 4.0));
+        assert_eq!(shares(&first), vec![("app".to_string(), 0.0)]);
+        assert!(near(chart(&first), 4.0) && first.chart.keys.last().map(String::as_str) == Some(UNATTRIBUTED));
+        // app's own window: all 12 of it, as before the merge.
+        q.back = 2;
+        let second = build(&s, &h, &q);
+        assert_eq!(shares(&second), vec![("app".to_string(), 12.0)]);
+        assert!(near(second.projects[0].total.part, 1.0) && near(chart(&second), 12.0));
+        // Across midnight: app 1 from one day, web 5 from the next; app
+        // counted 13 in all, as it used.
+        q.back = 1;
+        let third = build(&s, &h, &q);
+        assert_eq!(shares(&third), vec![("web".to_string(), 5.0), ("app".to_string(), 1.0)]);
+        assert!(near(chart(&third), 6.0));
+        assert!(![&first, &second, &third].iter().any(|v| v.days_unsplit));
+        assert!(first.whole_days && second.whole_days && third.whole_days);
+        // Merged before they kept their windows: Oct 2 holds only this
+        // window, so it's all its own; Oct 1 holds three, so app's 1 there
+        // is left out, and said.
+        for v in s.slices.values_mut() {
+            v.session_parts.clear();
+        }
+        let third = build(&s, &h, &q);
+        assert_eq!(shares(&third), vec![("web".to_string(), 5.0), ("app".to_string(), 0.0)]);
+        assert!(third.days_unsplit);
+    }
+
+    #[test]
+    fn a_day_merged_before_it_kept_its_windows_is_all_its_only_windows() {
+        // 0.1.8 merged a day with one 5-hour window in it: app's 12 are
+        // still that window's, as 0.1.8 showed.
+        let names = HashMap::new();
+        let mut s = Stats::default();
+        let mut h = History::default();
+        h.set_window(summary(Window::Session, "2026-10-01T10:00:00Z", "2026-10-01T15:00:00Z", 12.0));
+        shared(&mut s, "2026-10-01T11:00:00Z", "h/o/app=app", 0.0, 0.0, 12.0);
+        s.compact(t("2026-12-13T12:00:00Z"), &History::default()); // as 0.1.8: no parts
+        assert!(s.slices.values().all(|v| v.session_parts.is_empty()));
+        let mut q = query(Range::Session, &names);
+        q.back = 1;
+        let v = build(&s, &h, &q);
+        assert_eq!((v.from, v.total.share, v.days_unsplit), (t("2026-10-01T10:00:00Z"), Some(12.0), false));
+    }
+
+    #[test]
+    fn a_week_holding_a_day_whole_never_takes_a_part_placed_in_the_next() {
+        // Two weeks overlap by 5 minutes (as a reset 10 minutes early can
+        // make them): web's 4 at 23:58 are the second week's, also in the
+        // first week's last whole day.
+        let names = HashMap::new();
+        let mut s = Stats::default();
+        let mut h = History::default();
+        h.set_window(summary(Window::Weekly, "2026-09-23T00:00:00Z", "2026-10-01T00:00:00Z", 1.0));
+        h.set_window(summary(Window::Weekly, "2026-09-30T23:55:00Z", "2026-10-07T23:55:00Z", 4.0));
+        shared(&mut s, "2026-09-29T10:00:00Z", "h/o/app=app", 1.0, 0.0, 0.0);
+        shared(&mut s, "2026-09-30T23:50:00Z", "h/o/web=web", 4.0, 0.0, 0.0);
+        s.compact(t("2026-12-13T12:00:00Z"), &h);
+        let mut q = query(Range::Week, &names);
+        q.back = 2;
+        let first = build(&s, &h, &q);
+        assert_eq!((first.from, first.total.share), (t("2026-09-23T00:00:00Z"), Some(1.0)));
+        q.back = 1;
+        let second = build(&s, &h, &q);
+        assert_eq!((second.from, second.total.share, second.days_unsplit), (t("2026-09-30T23:55:00Z"), Some(4.0), false));
+    }
+
 }

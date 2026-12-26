@@ -454,6 +454,39 @@ test.describe("stats: plans, Unattributed and old sessions", () => {
     await expect(page.locator(".summary .resets-used")).toContainText("the weekly limit started over (seen from the usage alone: the count of free resets wasn't read then)");
   });
 
+  test("an old window with days that don't say their window says its split leaves them out", async ({ page }) => {
+    const s = stats();
+    const pct = { measure: "percent", can_percent: true, limit: { window: "session", used: 2, unattributed: 0, since: s.view.from } };
+    Object.assign(s.view, pct, { days_unsplit: true });
+    await open(page, "stats.html", { stats: s });
+    await expect(page.locator(".summary .days-unsplit")).toHaveText("Some of this window's days were merged into whole days before TKN View kept each window's part, so their use isn't split among its projects.");
+    // Not in cost (those are the days' own), nor in percent without it.
+    s.view.measure = "cost";
+    await open(page, "stats.html", { stats: s });
+    await expect(page.locator(".summary .days-unsplit")).toHaveCount(0);
+    const plain = stats();
+    Object.assign(plain.view, pct);
+    await open(page, "stats.html", { stats: plain });
+    await expect(page.locator(".summary .big")).toBeVisible();
+    await expect(page.locator(".summary .days-unsplit")).toHaveCount(0);
+  });
+
+  test("an old window holding part of a whole day says its replies, tokens and cost include all of it", async ({ page }) => {
+    const s = stats();
+    s.view.whole_days = true;
+    const text = "Older than 5 weeks, only whole days are kept: this window's replies, tokens and cost include all of the days it starts or ends in.";
+    await open(page, "stats.html", { stats: s });
+    await expect(page.locator(".summary .whole-days")).toHaveText(text);
+    // In percent too (its cost and replies are shown there as well).
+    Object.assign(s.view, { measure: "percent", can_percent: true, limit: { window: "session", used: 2, unattributed: 0, since: s.view.from } });
+    await open(page, "stats.html", { stats: s });
+    await expect(page.locator(".summary .whole-days")).toHaveText(text);
+    // Not without it.
+    await open(page, "stats.html", { stats: stats() });
+    await expect(page.locator(".summary .big")).toBeVisible();
+    await expect(page.locator(".summary .whole-days")).toHaveCount(0);
+  });
+
   test("without resets or raises there are no such lines", async ({ page }) => {
     await open(page, "stats.html", { stats: stats() });
     await expect(page.locator(".chart .limitmark")).toHaveCount(0);

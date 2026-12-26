@@ -100,7 +100,7 @@ pub fn sample(me: &str, now: DateTime<Utc>) -> StatsFile {
     }
     sample_readings(&mut f, now);
     super::shares::work_out(&mut f.stats, &mut f.limits, now);
-    f.stats.compact(now);
+    f.stats.compact(now, &f.limits);
     f
 }
 

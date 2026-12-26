@@ -216,7 +216,7 @@ impl Engine {
         // found nothing new: while a first read is still catching up, a
         // window's replies and readings can come in over several passes.
         if counted == 0 {
-            work.stats.compact(now);
+            work.stats.compact(now, &work.limits);
             work.limits.prune(now);
         }
         // Saved only if the store loaded cleanly: a damaged file that couldn't

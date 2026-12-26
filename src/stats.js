@@ -316,6 +316,17 @@ function summary(v, tool) {
   const resetNote = resets.length
     ? `<p class="hint resets-used">${resets.map((m) => esc(limitMarkText(m))).join(". ")}.</p>`
     : "";
+  // Days merged (older than 5 weeks) by 0.1.8 or earlier don't say which
+  // window their share belongs to: it's left out of this one's projects.
+  const daysNote = v.days_unsplit && v.measure === "percent"
+    ? `<p class="hint days-unsplit">Some of this window's days were merged into whole days before TKN View kept each window's part, so their use isn't split among its projects.</p>`
+    : "";
+  // Days older than 5 weeks keep no times: a window holding part of one
+  // counts all of it in replies, tokens and cost (shown in every measure;
+  // its percent is its own part).
+  const wholeNote = v.whole_days
+    ? `<p class="hint whole-days">Older than 5 weeks, only whole days are kept: this window's replies, tokens and cost include all of the days it starts or ends in.</p>`
+    : "";
   const nav = isWindow() && (v.prev || v.next)
     ? `<button class="wnav" id="prev" ${v.prev ? "" : "disabled"} title="The window before" aria-label="The window before">${ICON.left}</button>`
     : "";
@@ -327,7 +338,7 @@ function summary(v, tool) {
     ${big}
     <div class="sub">${esc(sub)}</div>
     <div class="period-row">${nav}<p class="hint period">${esc(periodText(v))}</p>${navNext}</div>
-    ${noReadings}${partly}${resetNote}
+    ${noReadings}${partly}${resetNote}${daysNote}${wholeNote}
   </section>`;
 }
 

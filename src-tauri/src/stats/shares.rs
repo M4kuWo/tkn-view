@@ -685,7 +685,7 @@ mod tests {
         let mut seen = vec![];
         for _ in 0..3 {
             work_out(&mut s, &mut h, now);
-            s.compact(now);
+            s.compact(now, &h);
             seen.push(total(&s));
         }
         assert_eq!(seen, vec![8.0, 8.0, 8.0]);
@@ -693,7 +693,7 @@ mod tests {
         // part of it is merged already.
         h.windows.clear();
         work_out(&mut s, &mut h, now);
-        s.compact(now);
+        s.compact(now, &h);
         assert_eq!(total(&s), 8.0);
     }
 
@@ -714,7 +714,7 @@ mod tests {
         // Second pass: the other reply.
         reply(&mut s, "2026-12-06T10:05:00Z", "pc", "web", 1_000_000);
         work_out(&mut s, &mut h, now);
-        s.compact(now);
+        s.compact(now, &h);
         work_out(&mut s, &mut h, now);
         assert_eq!([share(&s, "h/o/app").1, share(&s, "h/o/web").1, share(&s, UNATTRIBUTED).1], [4.0, 3.0, 1.0]);
     }
@@ -949,7 +949,7 @@ mod tests {
         reading(&mut h, "2026-10-01T10:10:00Z", 4.0, Window::Weekly, "2026-10-05T00:00:00Z");
         let now = t("2026-12-13T12:00:00Z");
         work_out(&mut s, &mut h, now); // first sight of an old window: worked out once
-        s.compact(now);
+        s.compact(now, &h);
         h.prune(now);
         assert!(s.slices.keys().all(|k| k.day));
         assert_eq!(share(&s, "h/o/app").1, 4.0);

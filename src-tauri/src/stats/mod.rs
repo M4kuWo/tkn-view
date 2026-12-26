@@ -145,11 +145,21 @@ pub struct SliceValue {
     /// this slice (a reset at 10:07 puts two windows in the 10:00 slice):
     /// so working out one window never takes away the other's part, and a
     /// window's own view takes only its own. Only in 15-minute slices: a
-    /// merged day keeps the sum.
+    /// merged day keeps its shares by window instead (`week_parts`).
     #[serde(default, skip_serializing_if = "is_zero_f")]
     pub week_before: f64,
     #[serde(default, skip_serializing_if = "is_zero_f")]
     pub session_before: f64,
+    /// A merged day's shares by the window they belong to (that window's
+    /// start, as in its summary): a day holds several 5-hour windows, and
+    /// two weeks where one ends that day, so each window's view takes its
+    /// own part (`Stats::compact`). A day merged before these were kept
+    /// (0.1.8 and earlier) has none; a share no window summary covers isn't
+    /// placed either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub week_parts: Vec<(DateTime<Utc>, f64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_parts: Vec<(DateTime<Utc>, f64)>,
 }
 
 fn is_zero_f(x: &f64) -> bool {
@@ -353,7 +363,9 @@ impl Stats {
 
     /// Merge slices older than `DETAIL_DAYS` into one per day, and drop
     /// titles of sessions that no longer have a slice of their own.
-    pub fn compact(&mut self, now: DateTime<Utc>) {
+    /// `history`: the windows' summaries, so a day keeps its shares by the
+    /// window they belong to (`SliceValue::week_parts`).
+    pub fn compact(&mut self, now: DateTime<Utc>, history: &limits::History) {
         let cutoff = day_start(now - Duration::days(DETAIL_DAYS));
         // A day keeps its sessions (kept for good: user, 2026-12-13), and the
         // shares of the limit worked out while the slices were detailed.
@@ -363,7 +375,10 @@ impl Stats {
             let mut day = k.clone();
             day.start = day_start(k.start);
             day.day = true;
-            merge(self.slices.entry(day).or_default(), &v);
+            let into = self.slices.entry(day).or_default();
+            merge(into, &v);
+            add_parts(&mut into.week_parts, &window_parts(history, &k, v.week_share, v.week_before, limits::Window::Weekly));
+            add_parts(&mut into.session_parts, &window_parts(history, &k, v.session_share, v.session_before, limits::Window::Session));
         }
         let live: std::collections::HashSet<&str> = self.slices.keys().map(|k| k.session.as_str()).collect();
         self.titles.retain(|s, _| live.contains(s.as_str()));
@@ -375,6 +390,41 @@ impl Stats {
     }
 }
 
+/// A 15-minute slice's share of one kind by the window it belongs to (the
+/// window's start): the window ending inside the slice gets `before`, the
+/// one after it the rest; else the window the slice lies in. A share no
+/// window's summary covers isn't placed.
+fn window_parts(history: &limits::History, k: &SliceKey, share: f64, before: f64, w: limits::Window) -> Vec<(DateTime<Utc>, f64)> {
+    if share <= 0.0 || k.account.is_empty() {
+        return vec![];
+    }
+    let end = k.start + Duration::minutes(SLICE_MINUTES);
+    let touching: Vec<&limits::WindowSummary> = history.windows_of(&k.provider, &k.account, w).filter(|s| s.start < end && s.end() > k.start).collect();
+    let latest = |not: Option<DateTime<Utc>>| touching.iter().filter(|s| Some(s.start) != not).max_by_key(|s| s.start).map(|s| s.start);
+    match touching.iter().find(|s| k.start < s.end() && s.end() < end) {
+        Some(ending) => {
+            let mut out = vec![(ending.start, before.min(share))];
+            if let Some(next) = latest(Some(ending.start)).filter(|n| *n > ending.start) {
+                out.push((next, (share - before).max(0.0)));
+            }
+            out.retain(|(_, x)| *x > 0.0);
+            out
+        }
+        None => latest(None).map(|s| vec![(s, share)]).unwrap_or_default(),
+    }
+}
+
+/// Add shares by window to a merged day's (one entry per window).
+fn add_parts(into: &mut Vec<(DateTime<Utc>, f64)>, parts: &[(DateTime<Utc>, f64)]) {
+    for &(start, x) in parts {
+        match into.iter_mut().find(|(s, _)| *s == start) {
+            Some((_, y)) => *y += x,
+            None => into.push((start, x)),
+        }
+    }
+    into.sort_by_key(|(s, _)| *s);
+}
+
 fn merge(into: &mut SliceValue, v: &SliceValue) {
     into.replies += v.replies;
     into.tokens.add(&v.tokens);
@@ -382,6 +432,8 @@ fn merge(into: &mut SliceValue, v: &SliceValue) {
     into.unpriced += v.unpriced;
     into.week_share += v.week_share;
     into.session_share += v.session_share;
+    add_parts(&mut into.week_parts, &v.week_parts);
+    add_parts(&mut into.session_parts, &v.session_parts);
 }
 
 /// Everything Stats keeps, in one file, so totals and "where each log was
@@ -565,6 +617,53 @@ mod tests {
     }
 
     #[test]
+    fn a_merged_day_keeps_its_shares_by_window() {
+        // A week ending Oct 1 at 07:07 and the next: the slices before 07:07
+        // are the first week's, the 07:00 slice 3 of its 5, the rest the next
+        // week's. One 5-hour window ends that day too.
+        let window = |w: limits::Window, start: &str, resets: &str| limits::WindowSummary {
+            provider: "claude".into(),
+            account: "a1".into(),
+            window: w,
+            start: t(start),
+            resets_at: t(resets),
+            used: 10.0,
+            unattributed: 0.0,
+            estimated: 0.0,
+            readings: 2,
+            plan: None,
+            full_at: None,
+            raised_at: None,
+            resets_used: vec![],
+            ended_at: None,
+        };
+        let mut h = limits::History::default();
+        h.set_window(window(limits::Window::Weekly, "2026-09-24T07:07:00Z", "2026-10-01T07:07:00Z"));
+        h.set_window(window(limits::Window::Weekly, "2026-10-01T07:07:00Z", "2026-10-08T07:07:00Z"));
+        h.set_window(window(limits::Window::Session, "2026-10-01T04:00:00Z", "2026-10-01T09:00:00Z"));
+        let mut s = Stats::default();
+        for (at, week, before, session) in [("2026-10-01T05:00:00Z", 2.0, 0.0, 1.0), ("2026-10-01T07:00:00Z", 5.0, 3.0, 1.5), ("2026-10-01T09:00:00Z", 4.0, 0.0, 0.0)] {
+            s.add(&ev(at, "claude-opus-5-5", 100, 10), "a1", "pc", &proj("p"));
+            let v = s.slices.iter_mut().find(|(k, _)| k.start == slice_start(t(at))).unwrap().1;
+            (v.week_share, v.week_before, v.session_share) = (week, before, session);
+        }
+        // (an account with no windows kept: its share isn't placed)
+        s.add(&ev("2026-10-01T05:00:00Z", "claude-opus-5-5", 100, 10), "a2", "pc", &proj("p"));
+        s.slices.iter_mut().filter(|(k, _)| k.account == "a2").for_each(|(_, v)| v.week_share = 1.0);
+        s.compact(t("2026-12-13T12:00:00Z"), &h);
+        let day = |account: &str| s.slices.iter().find(|(k, _)| k.day && k.account == account).unwrap().1.clone();
+        let a1 = day("a1");
+        assert_eq!(a1.week_share, 11.0);
+        assert_eq!(a1.week_parts, vec![(t("2026-09-24T07:07:00Z"), 5.0), (t("2026-10-01T07:07:00Z"), 6.0)]);
+        assert_eq!(a1.session_parts, vec![(t("2026-10-01T04:00:00Z"), 2.5)]);
+        assert_eq!((day("a2").week_share, day("a2").week_parts.len()), (1.0, 0));
+        // and it's saved and read back with the day
+        let file = StatsFile { stats: s.clone(), ..Default::default() };
+        let back: StatsFile = serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
+        assert_eq!(back.stats.slices, s.slices);
+    }
+
+    #[test]
     fn old_slices_merge_into_days_and_keep_their_totals() {
         let mut s = Stats::default();
         s.add(&ev("2026-10-01T10:01:00Z", "claude-opus-5-5", 100, 10), "a1", "pc", &proj("p"));
@@ -573,7 +672,7 @@ mod tests {
         s.set_title("s1", "Fix the tray icon");
         // shares worked out earlier stay with the day
         s.slices.values_mut().for_each(|v| (v.week_share, v.session_share) = (1.5, 4.0));
-        s.compact(t("2026-12-13T12:00:00Z"));
+        s.compact(t("2026-12-13T12:00:00Z"), &limits::History::default());
         let keys: Vec<_> = s.slices.keys().map(|k| (k.start, k.session.clone(), k.day)).collect();
         // a day keeps its sessions (data is kept for good)
         assert_eq!(keys, vec![(t("2026-10-01T00:00:00Z"), "s1".into(), true), (t("2026-12-12T09:00:00Z"), "s1".into(), false)]);
@@ -581,7 +680,7 @@ mod tests {
         assert_eq!((day.replies, day.tokens.input, day.tokens.output), (2, 300, 30));
         assert_eq!((day.week_share, day.session_share), (3.0, 8.0));
         assert!(s.titles.contains_key("s1"));
-        s.compact(t("2026-12-14T12:00:00Z")); // again: a day stays a day
+        s.compact(t("2026-12-14T12:00:00Z"), &limits::History::default()); // again: a day stays a day
         assert_eq!(s.slices.len(), 2);
     }
 
